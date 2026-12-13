@@ -1,5 +1,5 @@
-# Source: rust:1.97-bookworm
-FROM rust@sha256:77fac8b98f9f46062bb680b6d25d5bcaabfc400143952ebc572e924bcbedc3fa
+# Source: rust:1.100-bookworm
+FROM rust@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
 
 # Pin the unreleased fix for AppRun permissions when executed by non-owners.
 # https://github.com/crabnebula-dev/cargo-packager/issues/492

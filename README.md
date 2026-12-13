@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="assets/icons/io.github.andrinbr.xl_view.svg" alt="XL-View logo" width="128" />
+  <img src="assets/icons/io.github.andrinbr.xl-view.svg" alt="XL-View logo" width="128" />
 
   # XL-View
 
@@ -24,7 +24,7 @@ targets JPEG XL and handles large images such as panoramas.
 - **Responsive large-image viewing:** open panoramas and other large images without blocking the UI, with smooth panning
 - **Sharp scaling:** high-quality resampling for a detailed view
 - **Image cache and preloading:** keep recent images in memory and preload adjacent files for faster browsing
-- **Metadata overlay:** inspect image, output, and EXIF details without leaving the viewer
+- **Info sidebar:** inspect image, output, and EXIF details beside the image, and adjust exposure and background
 - **Histogram:** see how an image's brightness spreads from shadows to HDR highlights.
   Dashed lines mark SDR white (203 nits) and each stop above it, a solid line the peak declared in its metadata.
 - **Exposure adjustment:** brighten or darken an image to inspect highlights and shadows
@@ -114,6 +114,7 @@ Options:
       --diagnostics              Show a test pattern and print runtime/display diagnostics
       --output <OUTPUT>          Select the display output encoding [default: auto] [possible values: auto, pq, sdr]
       --background <BACKGROUND>  Select the background used outside and behind transparent image pixels [default: black] [possible values: black, middle-gray, white, checkerboard]
+      --toolbar <TOOLBAR>        Select whether the toolbar hides when idle, stays pinned or stays hidden [default: auto] [possible values: auto, pinned, hidden]
       --cache <MIB>              Decoded-image cache budget in MiB [default: 25% of system RAM, at least 2048, a value of 0 disables the cache]
       --gpu-memory <MIB>         Maximum GPU image memory in MiB [default: 1024]
   -h, --help                     Print help
@@ -127,8 +128,8 @@ the color-bar test pattern instead.
 
 By default, the viewer uses HDR output when the display supports it and sRGB
 otherwise. Use `--output pq` or `--output sdr` to require a mode,
-`--background` to change what shows behind transparent pixels, and `--cache` /
-`--gpu-memory` to tune memory use.
+`--background` to change what shows behind transparent pixels, `--toolbar` to
+pin or hide the toolbar, and `--cache` / `--gpu-memory` to tune memory use.
 
 ## Controls
 
@@ -146,7 +147,8 @@ otherwise. Use `--output pq` or `--output sdr` to require a mode,
 | `[` / `]` | Decrease / increase exposure |
 | `R` | Reset view and exposure |
 | `B` | Cycle background (black, middle gray, white, checkerboard) |
-| `I` | Toggle image/output/EXIF metadata overlay |
+| `I` | Toggle the info sidebar |
+| `T` | Cycle toolbar (auto-hide, pinned, hidden) |
 | `F11` / `Enter` | Toggle fullscreen |
 | `Esc` | Leave fullscreen |
 | `Q` / `Ctrl+Q` | Quit |
@@ -167,8 +169,6 @@ Only JPEG XL (`.jxl`) is supported.
 
 Supported source encodings include SDR, PQ, HLG, gain maps, and linear RGB (including scRGB).
 All can be displayed in either HDR or SDR mode.
-
-For gain map files whose base image is HDR, XL-View always shows that HDR image (tone mapped in SDR mode).
 
 ## Troubleshooting
 
@@ -210,7 +210,5 @@ where relevant.
 
 Copyright information is available in [COPYRIGHT](COPYRIGHT). XL-View is
 licensed under GPL-3.0-only, see [LICENSE](LICENSE). License information for
-Rust dependencies is available in
-[THIRD-PARTY-LICENSES.html](docs/legal/THIRD-PARTY-LICENSES.html). The bundled Adwaita
-Sans font is licensed under the SIL Open Font License 1.1, see
-[AdwaitaSans-LICENSE.txt](assets/fonts/AdwaitaSans-LICENSE.txt).
+Rust dependencies and the bundled third-party assets is available in
+[THIRD-PARTY-LICENSES.html](docs/legal/THIRD-PARTY-LICENSES.html).

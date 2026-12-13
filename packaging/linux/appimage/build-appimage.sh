@@ -69,7 +69,6 @@ test -f "$appdir/usr/share/icons/hicolor/scalable/apps/$APPLICATION_ID.svg"
 test -s "$license_dir/COPYRIGHT"
 test -s "$license_dir/LICENSE"
 test -s "$license_dir/THIRD-PARTY-LICENSES.html"
-test -s "$license_dir/AdwaitaSans-LICENSE.txt"
 test -s "$license_dir/AppImage-RUNTIME-LICENSE.txt"
 
 # Validate desktop and AppStream metadata.

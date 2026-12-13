@@ -19,7 +19,7 @@
       <li>Responsive large-image viewing: open panoramas and other large images without blocking the UI, with smooth panning</li>
       <li>Sharp scaling: high-quality resampling for a detailed view</li>
       <li>Image cache and preloading: keep recent images in memory and preload adjacent files for faster browsing</li>
-      <li>Metadata overlay: inspect image, output, and EXIF details without leaving the viewer</li>
+      <li>Info sidebar: inspect image, output, and EXIF details beside the image, and adjust exposure and background</li>
       <li>Exposure adjustment: brighten or darken an image to inspect highlights and shadows</li>
       <li>Selectable backgrounds: assess contrast, edges, and transparency on different backgrounds</li>
       <li>Display diagnostics: show a test pattern and runtime/display information</li>
@@ -50,12 +50,27 @@
   </branding>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/andrinbr/xl-view/v0.5.0/docs/screenshots/xl-view-example-image.png</image>
-      <caption>A large HDR panorama with the metadata overlay open</caption>
+      <image>https://raw.githubusercontent.com/andrinbr/xl-view/v0.6.0/docs/screenshots/xl-view-example-image.png</image>
+      <caption>A large HDR panorama with the info sidebar open</caption>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.6.0" date="2026-12-13">
+      <url type="details">https://github.com/andrinbr/xl-view/releases/tag/v0.6.0</url>
+      <description>
+        <p>This release redesigns the user interface, adds support for gain maps with an HDR base image, and follows the SDR brightness setting on Windows and Linux.</p>
+        <ul>
+          <li>Redesigned the user interface with a new toolbar, welcome screen and info sidebar</li>
+          <li>Added on-screen messages, so errors and notices are also visible in fullscreen</li>
+          <li>Added the ICC profile name to the image details in the info sidebar</li>
+          <li>Added support for JPEG XL gain maps with an HDR base image: SDR displays now show the SDR image reconstructed from the gain map instead of a tone-mapped HDR image</li>
+          <li>Added support for the SDR brightness setting on Windows and Linux, so images in HDR mode match the brightness of the rest of the desktop</li>
+          <li>Fixed images with some color profiles, such as ProPhoto RGB, failing to open</li>
+          <li>Fixed minor bugs and updated dependencies</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.5.0" date="2026-11-21">
       <url type="details">https://github.com/andrinbr/xl-view/releases/tag/v0.5.0</url>
       <description>

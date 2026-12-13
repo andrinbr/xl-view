@@ -1,34 +1,27 @@
+//! What the info sidebar shows about the loaded image.
+
 use std::path::Path;
 use std::time::Duration;
 
 use xl_view::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
-use xl_view::decode::{
-    DecodedImage, GainMapStatus, Histogram, SourceColorEncoding, SourceDynamicRange,
-};
+use xl_view::decode::{DecodedImage, GainMapStatus, SourceColorEncoding, SourceDynamicRange};
 use xl_view::metadata::{ExifMetadata, XmpMetadata};
-use xl_view::units::{format_mib, milliseconds, u64_from_usize};
+use xl_view::units::{
+    BYTES_PER_GIB, BYTES_PER_MIB, bytes_to_mib, format_mib, milliseconds, u64_from_usize,
+};
 
 use super::files::file_name;
-use crate::gpu::{OverlayRow, OverlaySection};
+use crate::ui::{InfoRow, InfoSection, InfoSectionKind};
 
 #[derive(Debug)]
 pub(super) struct LoadedImageSummary {
-    pub(super) decode_timing: DecodeTiming,
     pub(super) dimensions: (u32, u32),
-    pub(super) exif: Option<ExifMetadata>,
     pub(super) file_name: String,
     pub(super) gain_map: Option<GainMapStatus>,
     pub(super) hdr_source: bool,
-    pub(super) histogram: Histogram,
-    /// Of a PQ or HLG source, or the headroom of an applied gain map. The
-    /// histogram marks it.
-    pub(super) intensity_target: Option<SourceIntensityTarget>,
-    pub(super) memory_bytes: usize,
-    pub(super) source_color_space: String,
-    pub(super) source_peak: SourceIntensityTarget,
-    pub(super) peak_reference: Option<String>,
-    pub(super) source_transfer: String,
-    pub(super) xmp: Option<XmpMetadata>,
+    /// What the info sidebar shows below its status line, which describes
+    /// the output. The image does not change, so they are built only once.
+    pub(super) sections: Vec<InfoSection>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,129 +31,132 @@ pub(super) enum DecodeTiming {
 }
 
 impl LoadedImageSummary {
-    /// Builds the metadata overlay, with `display_rows` describing the output.
-    pub(super) fn overlay_sections(
-        &self,
-        display_rows: Vec<(String, String)>,
-    ) -> Vec<OverlaySection> {
-        let mut source_rows = vec![
-            ("Range".to_owned(), self.range_summary()),
-            ("Color space".to_owned(), self.source_color_space.clone()),
-        ];
-        if let Some(status) = self.gain_map {
-            source_rows.push(("Gain map".to_owned(), gain_map_summary(status)));
-        }
-        source_rows.push(("Source peak".to_owned(), self.source_peak_summary()));
-        let mut source_rows = text_rows(source_rows);
-        source_rows.push(OverlayRow::Histogram {
-            label: "Histogram".to_owned(),
-            bins: self.histogram,
-            intensity_target: self.intensity_target,
-        });
-        let mut sections = vec![
-            OverlaySection {
-                title: "IMAGE",
-                rows: text_rows(vec![
-                    ("File".to_owned(), self.file_name.clone()),
-                    (
-                        "Dimensions".to_owned(),
-                        dimensions_summary(self.dimensions.0, self.dimensions.1),
-                    ),
-                    (
-                        "Decode".to_owned(),
-                        decode_summary(self.decode_timing, self.memory_bytes),
-                    ),
-                ]),
-            },
-            OverlaySection {
-                title: "SOURCE",
-                rows: source_rows,
-            },
-            OverlaySection {
-                title: "DISPLAY & VIEWER",
-                rows: text_rows(display_rows),
-            },
-        ];
-        let capture_rows = capture_metadata_rows(self.exif.as_ref());
-        if !capture_rows.is_empty() {
-            sections.push(OverlaySection {
-                title: "CAPTURE",
-                rows: text_rows(capture_rows),
-            });
-        }
-        let attribution_rows = attribution_metadata_rows(self.exif.as_ref(), self.xmp.as_ref());
-        if !attribution_rows.is_empty() {
-            sections.push(OverlaySection {
-                title: "ATTRIBUTION",
-                rows: text_rows(attribution_rows),
-            });
-        }
-        sections
-    }
-
-    fn range_summary(&self) -> String {
-        source_range_summary(
-            self.hdr_source,
-            &self.source_transfer,
-            matches!(self.gain_map, Some(GainMapStatus::Applied { .. })),
-        )
-    }
-
-    fn source_peak_summary(&self) -> String {
-        let peak = self.source_peak.nits();
-        match &self.peak_reference {
-            Some(reference) => format!("{peak:.0} nits ({reference})"),
-            None => format!("{peak:.0} nits"),
-        }
-    }
-
+    /// `file_bytes` is the size of the file that was decoded.
     pub(super) fn from_decoded(
         path: &Path,
+        file_bytes: u64,
         image: &DecodedImage,
         decode_timing: DecodeTiming,
     ) -> Self {
-        let (source_color_space, source_transfer) =
-            source_encoding_details(&image.metadata.color_encoding);
+        let file_name = file_name(path);
         Self {
-            decode_timing,
             dimensions: (image.width, image.height),
-            file_name: file_name(path),
-            exif: image.metadata.exif.clone(),
             gain_map: image.gain_map,
             hdr_source: image.hdr_source,
-            histogram: image.histogram,
-            intensity_target: match image.gain_map {
-                Some(GainMapStatus::Applied { headroom_stops }) => SourceIntensityTarget::new(
-                    f64::from(HDR_REFERENCE_WHITE_NITS) * f64::from(headroom_stops).exp2(),
-                ),
-                _ => matches!(
-                    image.source_dynamic_range,
-                    SourceDynamicRange::Pq | SourceDynamicRange::Hlg
-                )
-                .then_some(image.intensity_target),
-            },
-            memory_bytes: image.memory_cost_bytes,
-            source_color_space,
-            source_transfer,
-            source_peak: image.source_peak,
-            peak_reference: match image.source_dynamic_range {
-                SourceDynamicRange::Sdr => None,
-                SourceDynamicRange::Linear => image.linear_unit.map(|unit| {
-                    let suffix = if unit.assumed { ", assumed" } else { "" };
-                    format!("unit {:.0} nits{suffix}", unit.nits)
-                }),
-                SourceDynamicRange::Pq | SourceDynamicRange::Hlg => {
-                    Some(format!("target {:.0} nits", image.intensity_target.nits()))
-                }
-            },
-            xmp: image.metadata.xmp.clone(),
+            sections: info_sections(&file_name, file_bytes, image, decode_timing),
+            file_name,
         }
     }
 }
 
-fn text_rows(rows: Vec<(String, String)>) -> Vec<OverlayRow> {
+fn info_sections(
+    file_name: &str,
+    file_bytes: u64,
+    image: &DecodedImage,
+    decode_timing: DecodeTiming,
+) -> Vec<InfoSection> {
+    let (source_color_space, source_transfer) =
+        source_encoding_details(&image.metadata.color_encoding);
+    let range = source_range_summary(
+        image.hdr_source,
+        &source_transfer,
+        matches!(image.gain_map, Some(GainMapStatus::Applied { .. })),
+    );
+    let mut source_rows = vec![
+        ("Range".to_owned(), range),
+        ("Color space".to_owned(), source_color_space),
+    ];
+    if let Some(status) = image.gain_map {
+        source_rows.push(("Gain map".to_owned(), gain_map_summary(status)));
+    }
+    source_rows.push(("Source peak".to_owned(), source_peak_summary(image)));
+    let mut source_rows = text_rows(source_rows);
+    source_rows.push(InfoRow::Histogram {
+        bins: image.histogram,
+        intensity_target: histogram_target(image),
+    });
+    let mut sections = vec![
+        InfoSection {
+            kind: InfoSectionKind::Image,
+            rows: text_rows(vec![
+                ("File".to_owned(), file_summary(file_name, file_bytes)),
+                (
+                    "Dimensions".to_owned(),
+                    dimensions_summary(image.width, image.height),
+                ),
+                (
+                    "Decode".to_owned(),
+                    decode_summary(decode_timing, image.memory_cost_bytes),
+                ),
+            ]),
+        },
+        InfoSection {
+            kind: InfoSectionKind::Source,
+            rows: source_rows,
+        },
+    ];
+    let exif = image.metadata.exif.as_ref();
+    let capture_rows = capture_metadata_rows(exif);
+    if !capture_rows.is_empty() {
+        sections.push(InfoSection {
+            kind: InfoSectionKind::Capture,
+            rows: text_rows(capture_rows),
+        });
+    }
+    let attribution_rows = attribution_metadata_rows(exif, image.metadata.xmp.as_ref());
+    if !attribution_rows.is_empty() {
+        sections.push(InfoSection {
+            kind: InfoSectionKind::Attribution,
+            rows: text_rows(attribution_rows),
+        });
+    }
+    sections
+}
+
+/// The intensity target of a PQ or HLG source, or the headroom of the image
+/// that a gain map reconstructs. The histogram marks it.
+fn histogram_target(image: &DecodedImage) -> Option<SourceIntensityTarget> {
+    match image.gain_map {
+        Some(GainMapStatus::Applied { headroom_stops, .. }) if headroom_stops > 0.0 => {
+            SourceIntensityTarget::new(
+                f64::from(HDR_REFERENCE_WHITE_NITS) * f64::from(headroom_stops).exp2(),
+            )
+        }
+        // The SDR image reconstructed from an HDR base has no headroom to mark.
+        Some(GainMapStatus::Applied { .. }) => None,
+        _ => matches!(
+            image.source_dynamic_range,
+            SourceDynamicRange::Pq | SourceDynamicRange::Hlg
+        )
+        .then_some(image.intensity_target),
+    }
+}
+
+fn source_peak_summary(image: &DecodedImage) -> String {
+    let peak = image.source_peak.nits();
+    // The base image's target or unit does not describe a reconstructed image.
+    if matches!(image.gain_map, Some(GainMapStatus::Applied { .. })) {
+        return format!("{peak:.0} nits");
+    }
+    let reference = match image.source_dynamic_range {
+        SourceDynamicRange::Sdr => None,
+        SourceDynamicRange::Linear => image.linear_unit.map(|unit| {
+            let suffix = if unit.assumed { ", assumed" } else { "" };
+            format!("unit {:.0} nits{suffix}", unit.nits)
+        }),
+        SourceDynamicRange::Pq | SourceDynamicRange::Hlg => {
+            Some(format!("target {:.0} nits", image.intensity_target.nits()))
+        }
+    };
+    match reference {
+        Some(reference) => format!("{peak:.0} nits ({reference})"),
+        None => format!("{peak:.0} nits"),
+    }
+}
+
+fn text_rows(rows: Vec<(String, String)>) -> Vec<InfoRow> {
     rows.into_iter()
-        .map(|(label, value)| OverlayRow::Text(label, value))
+        .map(|(label, value)| InfoRow::Text(label, value))
         .collect()
 }
 
@@ -182,19 +178,25 @@ fn source_encoding_details(encoding: &SourceColorEncoding) -> (String, String) {
         }
         SourceColorEncoding::Icc {
             color_space,
+            description,
             profile_bytes,
-        } => (
-            format!("ICC profile, {color_space} ({profile_bytes} bytes)"),
-            "ICC-defined".to_owned(),
-        ),
+        } => {
+            let name = description
+                .as_ref()
+                .map_or_else(String::new, |name| format!("{name}, "));
+            (
+                format!("{name}ICC profile ({color_space}, {profile_bytes} bytes)"),
+                "ICC-defined".to_owned(),
+            )
+        }
     }
 }
 
 /// Names the transfer function as such, because several share their name
 /// with a set of primaries in the color space row. An applied gain map is
-/// listed because it, not the transfer function, can make the image HDR.
-/// Whether it does depends on the reconstructed peak, so a dark image can
-/// read "SDR (… + gain map)".
+/// listed because it, not the transfer function, decides whether the image
+/// is HDR. From an SDR base that depends on the reconstructed peak, so a dark
+/// image can read "SDR (… + gain map)", like the SDR image of an HDR base.
 fn source_range_summary(hdr: bool, transfer_function: &str, gain_map_applied: bool) -> String {
     let range = if hdr { "HDR" } else { "SDR" };
     let gain_map = if gain_map_applied { " + gain map" } else { "" };
@@ -203,10 +205,15 @@ fn source_range_summary(hdr: bool, transfer_function: &str, gain_map_applied: bo
 
 fn gain_map_summary(status: GainMapStatus) -> String {
     match status {
-        GainMapStatus::Applied { headroom_stops } => {
-            format!("Applied (from SDR base, {headroom_stops:.1} stops headroom)")
+        GainMapStatus::Applied {
+            base,
+            headroom_stops,
+        } if headroom_stops > 0.0 => {
+            format!("Applied (from {base} base, {headroom_stops:.1} stops headroom)")
         }
-        GainMapStatus::Available => "Available (showing SDR base)".to_owned(),
+        // The SDR image reconstructed from an HDR base has no headroom to report.
+        GainMapStatus::Applied { base, .. } => format!("Applied (from {base} base)"),
+        GainMapStatus::Available { base } => format!("Available (showing {base} base)"),
         GainMapStatus::NotApplied(reason) => format!("Not applied ({reason})"),
     }
 }
@@ -224,6 +231,23 @@ fn decode_summary(decode_timing: DecodeTiming, decoded_bytes: usize) -> String {
         "{timing}, {} MiB",
         format_mib(u64_from_usize(decoded_bytes)),
     )
+}
+
+/// The file name with its size on disk, such as "example.jxl (1.2 MiB)".
+/// Files below 1 MiB are given in KiB, and files of 1 GiB or more in GiB.
+fn file_summary(file_name: &str, bytes: u64) -> String {
+    let size = if bytes < 1024 {
+        format!("{bytes} bytes")
+    } else if bytes < BYTES_PER_MIB {
+        // Rounded to whole KiB.
+        format!("{} KiB", (bytes + 512) / 1024)
+    } else if bytes < BYTES_PER_GIB {
+        format!("{} MiB", format_mib(bytes))
+    } else {
+        let gib = format!("{:.1}", bytes_to_mib(bytes) / 1024.0);
+        format!("{} GiB", gib.strip_suffix(".0").unwrap_or(&gib))
+    };
+    format!("{file_name} ({size})")
 }
 
 fn dimensions_summary(width: u32, height: u32) -> String {
@@ -389,16 +413,21 @@ mod tests {
             source_encoding_details(&gray).0,
             "Grayscale, D50 white".to_owned()
         );
-        let icc = SourceColorEncoding::Icc {
+        let icc = |description: Option<&str>| SourceColorEncoding::Icc {
             color_space: "RGB".to_owned(),
-            profile_bytes: 21_012,
+            description: description.map(str::to_owned),
+            profile_bytes: 940,
         };
         assert_eq!(
-            source_encoding_details(&icc),
+            source_encoding_details(&icc(Some("ProPhoto RGB"))),
             (
-                "ICC profile, RGB (21012 bytes)".to_owned(),
+                "ProPhoto RGB, ICC profile (RGB, 940 bytes)".to_owned(),
                 "ICC-defined".to_owned()
             )
+        );
+        assert_eq!(
+            source_encoding_details(&icc(None)).0,
+            "ICC profile (RGB, 940 bytes)"
         );
         assert_eq!(
             source_range_summary(false, "sRGB", false),
@@ -427,6 +456,22 @@ mod tests {
         assert_eq!(
             decode_summary(DecodeTiming::CacheHit(Duration::from_millis(611)), 0),
             "611.0 ms (cached), 0 MiB"
+        );
+    }
+
+    #[test]
+    fn file_summary_adds_the_size_in_a_fitting_unit() {
+        assert_eq!(file_summary("a.jxl", 35), "a.jxl (35 bytes)");
+        assert_eq!(file_summary("a.jxl", 1024), "a.jxl (1 KiB)");
+        assert_eq!(file_summary("a.jxl", 340 * 1024 + 600), "a.jxl (341 KiB)");
+        assert_eq!(
+            file_summary("example.jxl", BYTES_PER_MIB * 6 / 5),
+            "example.jxl (1.2 MiB)"
+        );
+        assert_eq!(file_summary("a.jxl", BYTES_PER_MIB * 3), "a.jxl (3 MiB)");
+        assert_eq!(
+            file_summary("a.jxl", BYTES_PER_GIB * 5 / 2),
+            "a.jxl (2.5 GiB)"
         );
     }
 
@@ -474,8 +519,8 @@ mod tests {
                 ("Copyright".to_owned(), "CC0 fixture".to_owned()),
             ]
         );
-        assert!(capture_metadata_rows(None).is_empty());
-        assert!(attribution_metadata_rows(None, None).is_empty());
+        assert_eq!(capture_metadata_rows(None), []);
+        assert_eq!(attribution_metadata_rows(None, None), []);
 
         let mut empty = exif.clone();
         empty.aperture_f_number = None;
@@ -491,8 +536,8 @@ mod tests {
         empty.lens_make = None;
         empty.lens_model = None;
         empty.software = None;
-        assert!(capture_metadata_rows(Some(&empty)).is_empty());
-        assert!(attribution_metadata_rows(Some(&empty), None).is_empty());
+        assert_eq!(capture_metadata_rows(Some(&empty)), []);
+        assert_eq!(attribution_metadata_rows(Some(&empty), None), []);
 
         assert_eq!(format_exif_datetime("not a date"), "not a date".to_owned());
         assert_eq!(format_exposure_time(32.0 / 10_000.0), "1/313 s");
@@ -533,7 +578,7 @@ mod tests {
             capture_metadata_rows(Some(&unreadable)),
             [status("Invalid format")]
         );
-        assert!(attribution_metadata_rows(Some(&unreadable), None).is_empty());
+        assert_eq!(attribution_metadata_rows(Some(&unreadable), None), []);
     }
 
     #[test]
@@ -634,13 +679,15 @@ mod tests {
             let image = decode_file(&path, DecodeLimits::from_memory_ceiling_mib(64)).unwrap();
             let summary = LoadedImageSummary::from_decoded(
                 &path,
+                0,
                 &image,
                 DecodeTiming::Measured(Duration::ZERO),
             );
-            assert_eq!(summary.range_summary(), range);
-            assert_eq!(summary.source_peak_summary(), peak);
+            let rows = &summary.sections[1].rows;
+            assert_eq!(rows[0], InfoRow::Text("Range".to_owned(), range.to_owned()));
+            assert_eq!(source_peak_summary(&image), peak);
             // The histogram marks the target that the peak row names.
-            assert_eq!(summary.intensity_target.is_some(), peak.contains("target"));
+            assert_eq!(histogram_target(&image).is_some(), peak.contains("target"));
             // The title warning and range row share this same flag.
             assert_eq!(summary.hdr_source, hdr, "{name}");
         }
@@ -650,17 +697,34 @@ mod tests {
     fn gain_map_row_reports_what_was_done_with_the_gain_map() {
         use xl_view::decode::{GainMapSkipReason, Rendition, decode_memory_with_rendition};
 
-        assert_eq!(
-            gain_map_summary(GainMapStatus::Applied {
-                headroom_stops: 2.299_987_8
-            }),
-            "Applied (from SDR base, 2.3 stops headroom)"
-        );
+        let applied = |base, headroom_stops| GainMapStatus::Applied {
+            base,
+            headroom_stops,
+        };
+        for (status, expected) in [
+            (
+                applied(Rendition::Sdr, 2.299_987_8),
+                "Applied (from SDR base, 2.3 stops headroom)",
+            ),
+            (
+                applied(Rendition::Hdr, 1.0),
+                "Applied (from HDR base, 1.0 stops headroom)",
+            ),
+            // The SDR image reconstructed from an HDR base has no headroom.
+            (applied(Rendition::Hdr, 0.0), "Applied (from HDR base)"),
+            (
+                GainMapStatus::Available {
+                    base: Rendition::Hdr,
+                },
+                "Available (showing HDR base)",
+            ),
+        ] {
+            assert_eq!(gain_map_summary(status), expected);
+        }
         for (reason, expected) in [
-            (GainMapSkipReason::HdrBase, "Not applied (HDR base)"),
             (
                 GainMapSkipReason::NoHeadroom,
-                "Not applied (no added headroom)",
+                "Not applied (equal headrooms)",
             ),
             (GainMapSkipReason::TooLarge, "Not applied (over budget)"),
             (GainMapSkipReason::Malformed, "Not applied (invalid data)"),
@@ -689,25 +753,25 @@ mod tests {
             .unwrap();
             let summary = LoadedImageSummary::from_decoded(
                 path,
+                0,
                 &image,
                 DecodeTiming::Measured(Duration::ZERO),
             );
             // Only the reconstructed HDR rendition may raise the title warning.
             assert_eq!(summary.hdr_source, rendition == Rendition::Hdr);
             let rows = summary
-                .overlay_sections(Vec::new())
+                .sections
                 .into_iter()
-                .find(|section| section.title == "SOURCE")
+                .find(|section| section.kind == InfoSectionKind::Source)
                 .unwrap()
                 .rows;
-            let histogram = OverlayRow::Histogram {
-                label: "Histogram".to_owned(),
+            let histogram = InfoRow::Histogram {
                 bins: image.histogram,
                 intensity_target,
             };
             (rows, histogram)
         };
-        let row = |label: &str, value: &str| OverlayRow::Text(label.to_owned(), value.to_owned());
+        let row = |label: &str, value: &str| InfoRow::Text(label.to_owned(), value.to_owned());
         let path = fixture_path("test_pattern-gain-map.jxl");
         // The reconstructed image names the base image's transfer and the gain
         // map, and reports its measured peak without an intensity target. The

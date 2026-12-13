@@ -5,7 +5,9 @@ use wgpu::SurfaceColorSpaces;
 use wgpu::{SurfaceColorSpace, SurfaceFormatCapabilities, TextureFormat};
 use winit::dpi::PhysicalSize;
 
-use super::display_target::{DISPLAY_INFORMATION_SOURCE, HdrTarget, HdrUnavailableReason};
+use super::display_target::{
+    DISPLAY_INFORMATION_SOURCE, HdrTarget, HdrUnavailableReason, OutputLuminance,
+};
 use crate::cli::{BackgroundMode, OutputMode};
 use xl_view::color::HDR_REFERENCE_WHITE_NITS;
 
@@ -25,23 +27,26 @@ pub(super) struct SurfaceCandidate {
 pub(super) struct SurfaceSelection {
     candidate: SurfaceCandidate,
     display_target: HdrTarget,
-    output_peak_nits: f32,
+    output_luminance: OutputLuminance,
 }
 
 impl SurfaceSelection {
-    const fn pq(candidate: SurfaceCandidate, peak_nits: f32) -> Self {
+    const fn pq(candidate: SurfaceCandidate, target: OutputLuminance) -> Self {
         Self {
             candidate,
-            display_target: Ok(peak_nits),
-            output_peak_nits: peak_nits,
+            display_target: Ok(target),
+            output_luminance: target,
         }
     }
 
+    // The window system shows sRGB output at its own SDR white, which on
+    // Windows already follows the brightness slider. So sRGB keeps the fixed
+    // white, whatever the display target says.
     const fn srgb(candidate: SurfaceCandidate, display_target: HdrTarget) -> Self {
         Self {
             candidate,
             display_target,
-            output_peak_nits: HDR_REFERENCE_WHITE_NITS,
+            output_luminance: OutputLuminance::fixed_white(HDR_REFERENCE_WHITE_NITS),
         }
     }
 
@@ -53,8 +58,8 @@ impl SurfaceSelection {
         self.display_target
     }
 
-    pub(super) const fn output_peak_nits(self) -> f32 {
-        self.output_peak_nits
+    pub(super) const fn output_luminance(self) -> OutputLuminance {
+        self.output_luminance
     }
 
     pub(super) fn requires_surface_reconfiguration(self, current: Self) -> bool {

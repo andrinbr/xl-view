@@ -98,7 +98,7 @@ assert_equal "$(plutil -extract CFBundleDocumentTypes.0.CFBundleTypeExtensions.0
 # Check the icon and license payloads.
 icon_file=$(plutil -extract CFBundleIconFile raw "$plist")
 assert_nonempty_file "$resources/$icon_file"
-for license_file in LICENSE COPYRIGHT THIRD-PARTY-LICENSES.html AdwaitaSans-LICENSE.txt; do
+for license_file in LICENSE COPYRIGHT THIRD-PARTY-LICENSES.html; do
     assert_nonempty_file "$resources/licenses/$license_file"
 done
 

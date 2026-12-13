@@ -684,8 +684,8 @@ fn prioritized_tiles(
     let tile_size = f64::from(TILE_SIZE);
     let visible = TileWindow::visible(bounds, columns, rows);
     let center = (
-        (bounds.left + bounds.right) * 0.5,
-        (bounds.top + bounds.bottom) * 0.5,
+        f64::midpoint(bounds.left, bounds.right),
+        f64::midpoint(bounds.top, bounds.bottom),
     );
     let direction = previous_center.map_or((0.0, 0.0), |previous| {
         (center.0 - previous.0, center.1 - previous.1)

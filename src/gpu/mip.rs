@@ -71,8 +71,10 @@ pub(super) fn create_rgba16f_texture(
 
 pub(super) fn encode_premultiplied_rgba16f_row(source: &[f32], destination: &mut [u8]) {
     for (rgba, encoded) in source
-        .chunks_exact(4)
-        .zip(destination.chunks_exact_mut(CANONICAL_BYTES_PER_PIXEL))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(destination.as_chunks_mut::<CANONICAL_BYTES_PER_PIXEL>().0)
     {
         let alpha = if rgba[3].is_finite() {
             rgba[3].clamp(0.0, 1.0)
@@ -90,7 +92,7 @@ pub(super) fn encode_premultiplied_rgba16f_row(source: &[f32], destination: &mut
 }
 
 pub(super) fn mip_level_count(width: u32, height: u32) -> u32 {
-    u32::BITS - width.max(height).leading_zeros()
+    width.max(height).bit_width()
 }
 
 /// Conservative budget charge for an RGBA16F texture allocation.

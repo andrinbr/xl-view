@@ -98,9 +98,10 @@ type DeliverFunction = dyn Fn(DecodeCompletion) + Send + Sync;
 pub struct DecodeCoordinator {
     state: Arc<(Mutex<CoordinatorState>, Condvar)>,
     thread: Option<JoinHandle<()>>,
-    /// Whether decodes apply gain maps. Off, which keeps the SDR base image,
-    /// until an HDR rendition is selected. Shared with the decode thread,
-    /// which reads it when a base image is ready for its gain map.
+    /// Whether decodes produce the HDR image of gain map files. Off, which
+    /// gives their SDR image, until an HDR rendition is selected. Shared with
+    /// the decode thread, which reads it when a base image is ready for its
+    /// gain map.
     hdr_rendition: Arc<AtomicBool>,
 }
 
@@ -867,11 +868,14 @@ mod tests {
         };
 
         // The SDR base image, until an HDR display is reported.
-        assert_eq!(decode(1), Some(GainMapStatus::Available));
+        let sdr_base = Some(GainMapStatus::Available {
+            base: Rendition::Sdr,
+        });
+        assert_eq!(decode(1), sdr_base);
         coordinator.set_rendition(Rendition::Hdr);
         assert!(matches!(decode(2), Some(GainMapStatus::Applied { .. })));
         coordinator.set_rendition(Rendition::Sdr);
-        assert_eq!(decode(3), Some(GainMapStatus::Available));
+        assert_eq!(decode(3), sdr_base);
         coordinator.shutdown();
     }
 }

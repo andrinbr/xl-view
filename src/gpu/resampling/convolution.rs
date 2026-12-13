@@ -605,11 +605,8 @@ fn encode_resampled_row(samples: &mut [RgbaF32], output: &mut [u8], width: u32, 
         let bits = &mut bits[..samples.len()];
         bits.reinterpret_cast_mut::<half::f16>()
             .convert_from_f32_slice(samples);
-        for (&bits, encoded) in bits
-            .iter()
-            .zip(encoded.chunks_exact_mut(std::mem::size_of::<u16>()))
-        {
-            encoded.copy_from_slice(&bits.to_le_bytes());
+        for (&bits, encoded) in bits.iter().zip(encoded.as_chunks_mut::<2>().0) {
+            *encoded = bits.to_le_bytes();
         }
     }
 }
@@ -642,7 +639,9 @@ mod tests {
         resample_test_into_scratch(dimensions, source, view, &mut scratch, is_canceled)?;
         Ok(scratch
             .output
-            .chunks_exact(CANONICAL_BYTES_PER_PIXEL)
+            .as_chunks::<CANONICAL_BYTES_PER_PIXEL>()
+            .0
+            .iter()
             .map(|rgba| {
                 std::array::from_fn(|channel| {
                     let start = channel * 2;
@@ -1039,8 +1038,10 @@ mod tests {
         encode_resampled_row(&mut samples, &mut encoded, 5, 0);
         assert_eq!(encoded, scalar_reference);
         let output: Vec<f32> = encoded
-            .chunks_exact(2)
-            .map(|value| half::f16::from_le_bytes([value[0], value[1]]).to_f32())
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|value| half::f16::from_le_bytes(*value).to_f32())
             .collect();
         assert_eq!(&output[..4], &[0.0, 0.0, 0.0, 0.0]);
         assert_eq!(&output[4..8], &[0.0, -MAX_FINITE_F16, MAX_FINITE_F16, 1.0]);

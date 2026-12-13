@@ -14,7 +14,14 @@ const RENDERING_OPTIONS: RenderingOptions = RenderingOptions {
 };
 
 fn test_surface_selection(candidate: SurfaceCandidate, peak_nits: f32) -> SurfaceSelection {
-    let display_target = Ok(peak_nits);
+    test_surface_selection_with_output(candidate, OutputLuminance::fixed_white(peak_nits))
+}
+
+fn test_surface_selection_with_output(
+    candidate: SurfaceCandidate,
+    output: OutputLuminance,
+) -> SurfaceSelection {
+    let display_target = Ok(output);
     let capabilities = [wgpu::SurfaceFormatCapabilities {
         format: candidate.format,
         color_spaces: candidate
@@ -96,12 +103,18 @@ fn device_prefers_memory_usage_over_allocator_throughput() {
 
 #[test]
 fn hdr_metadata_describes_only_the_mapped_pq_output_peak() {
-    let pq_selection = test_surface_selection(
+    // On Wayland the mapped peak differs from the display's own peak. The
+    // metadata describes the encoded pixels, so it carries the mapped one.
+    let pq_selection = test_surface_selection_with_output(
         SurfaceCandidate {
             color_space: SurfaceColorSpace::Bt2100Pq,
             format: TextureFormat::Rgb10a2Unorm,
         },
-        750.0,
+        OutputLuminance {
+            peak_nits: 406.0,
+            white_nits: HDR_REFERENCE_WHITE_NITS,
+            display_peak_nits: 600.0,
+        },
     );
     let sdr_selection = test_surface_selection(
         SurfaceCandidate {
@@ -113,7 +126,7 @@ fn hdr_metadata_describes_only_the_mapped_pq_output_peak() {
 
     assert_eq!(
         output_hdr_metadata(pq_selection),
-        Some(HdrMetadata::display_mapped_bt2020(750.0))
+        Some(HdrMetadata::display_mapped_bt2020(406.0))
     );
     assert_eq!(output_hdr_metadata(sdr_selection), None);
 }
@@ -163,18 +176,72 @@ fn final_output_spaces_select_their_explicit_shader_transform() {
             (1_920, 1_080),
             None,
             true,
-            false,
         );
         assert_eq!(parameters.pq_output, expected_pq_output);
         assert_eq!(
-            parameters.hdr_reference_white_nits.to_bits(),
+            parameters.presentation_white_nits.to_bits(),
             HDR_REFERENCE_WHITE_NITS.to_bits()
         );
         assert_eq!(
-            parameters.source_peak_nits.to_bits(),
+            parameters.effective_source_peak_nits.to_bits(),
             HLG_PATTERN_SOURCE_PEAK_NITS.to_bits()
         );
     }
+}
+
+#[test]
+fn output_status_says_why_hdr_is_off() {
+    let format = |format, color_space: SurfaceColorSpace| wgpu::SurfaceFormatCapabilities {
+        format,
+        color_spaces: color_space.to_color_spaces().unwrap(),
+    };
+    let pq = format(TextureFormat::Rgb10a2Unorm, SurfaceColorSpace::Bt2100Pq);
+    let srgb = format(TextureFormat::Bgra8UnormSrgb, SurfaceColorSpace::Srgb);
+    let status = |capabilities: &[wgpu::SurfaceFormatCapabilities],
+                  output_mode,
+                  display_target,
+                  metadata_failed| {
+        let selection = select_required_surface(capabilities, output_mode, display_target).unwrap();
+        output_status(selection, output_mode, metadata_failed)
+    };
+    let both = [pq, srgb];
+    // The sidebar shows the display's own peak, which on Wayland differs from
+    // the peak the output is mapped to.
+    let available = Ok(OutputLuminance {
+        peak_nits: 297.0,
+        white_nits: HDR_REFERENCE_WHITE_NITS,
+        display_peak_nits: 600.0,
+    });
+
+    let hdr = status(&both, OutputMode::Auto, available, false);
+    assert_eq!(
+        hdr,
+        OutputStatus {
+            hdr: true,
+            detail: "600 nits peak".to_owned(),
+            problem: None,
+        }
+    );
+    let without_metadata = status(&both, OutputMode::Auto, available, true);
+    assert!(without_metadata.problem.unwrap().contains("too dark"));
+
+    let detail = |status: OutputStatus| {
+        assert!(!status.hdr && status.problem.is_none());
+        status.detail
+    };
+    let no_headroom = Err(super::super::display_target::HdrUnavailableReason::DisplayReportsSdr);
+    assert_eq!(
+        detail(status(&both, OutputMode::Auto, no_headroom, false)),
+        "Display is in SDR mode"
+    );
+    assert_eq!(
+        detail(status(&both, OutputMode::Sdr, available, false)),
+        "Chosen with --output sdr"
+    );
+    assert_eq!(
+        detail(status(&[srgb], OutputMode::Auto, available, false)),
+        "GPU has no HDR output format"
+    );
 }
 
 #[test]
@@ -197,11 +264,17 @@ fn shader_parameters_carry_exposure_as_a_uniform() {
         (1_920, 1_080),
         None,
         true,
-        false,
     );
-    assert_eq!(parameters.exposure_stops.to_bits(), (-1.25_f32).to_bits());
+    assert_eq!(
+        parameters.exposure_scale.to_bits(),
+        (-1.25_f32).exp2().to_bits()
+    );
     let effective_source_peak =
         HDR_REFERENCE_WHITE_NITS.max(HLG_PATTERN_SOURCE_PEAK_NITS * (-1.25_f32).exp2());
+    assert_eq!(
+        parameters.effective_source_peak_nits.to_bits(),
+        effective_source_peak.to_bits(),
+    );
     assert_eq!(
         parameters.effective_source_peak_pq.to_bits(),
         pq_oetf(effective_source_peak / 10_000.0).to_bits(),
@@ -213,12 +286,92 @@ fn shader_parameters_carry_exposure_as_a_uniform() {
 }
 
 #[test]
+fn shader_parameters_scale_the_source_peak_with_the_presentation_white() {
+    let candidate = SurfaceCandidate {
+        color_space: SurfaceColorSpace::Bt2100Pq,
+        format: TextureFormat::Rgb10a2Unorm,
+    };
+    for white_nits in [120.0_f32, 300.0] {
+        // The display peak differs, so the test fails if the shader takes it.
+        let output = OutputLuminance {
+            peak_nits: 600.0,
+            white_nits,
+            display_peak_nits: 900.0,
+        };
+        let parameters = shader_parameters(
+            test_surface_selection_with_output(candidate, output),
+            RENDERING_OPTIONS,
+            Some((800, 600)),
+            1_000.0,
+            (1_920, 1_080),
+            None,
+            false,
+        );
+        // The scaled peak stays above white, so it is the effective peak.
+        let source_peak_nits = 1_000.0 * (white_nits / HDR_REFERENCE_WHITE_NITS);
+        assert_eq!(
+            parameters.presentation_white_nits.to_bits(),
+            white_nits.to_bits()
+        );
+        assert_eq!(
+            parameters.effective_source_peak_nits.to_bits(),
+            source_peak_nits.to_bits()
+        );
+        assert_eq!(
+            parameters.effective_source_peak_pq.to_bits(),
+            pq_oetf(source_peak_nits / 10_000.0).to_bits()
+        );
+        assert_eq!(parameters.output_peak_nits.to_bits(), 600.0_f32.to_bits());
+    }
+
+    // Three stops darker, the scaled peak falls below white. White is then
+    // the effective peak, so nothing below it is tone-mapped.
+    let darkened = shader_parameters(
+        test_surface_selection_with_output(
+            candidate,
+            OutputLuminance {
+                peak_nits: 600.0,
+                white_nits: 300.0,
+                display_peak_nits: 600.0,
+            },
+        ),
+        RenderingOptions {
+            exposure_stops: -3.0,
+            ..RENDERING_OPTIONS
+        },
+        Some((800, 600)),
+        1_000.0,
+        (1_920, 1_080),
+        None,
+        false,
+    );
+    assert_eq!(
+        darkened.effective_source_peak_nits.to_bits(),
+        300.0_f32.to_bits()
+    );
+}
+
+#[test]
+fn shader_constants_mirror_the_working_white_and_hlg_pattern_peak() {
+    let shader = include_str!("../shaders/presentation.wgsl");
+    for expected in [
+        format!("const WORKING_REFERENCE_WHITE_NITS: f32 = {HDR_REFERENCE_WHITE_NITS:?};"),
+        format!("const HLG_PATTERN_SOURCE_PEAK_NITS: f32 = {HLG_PATTERN_SOURCE_PEAK_NITS:?};"),
+    ] {
+        assert!(
+            shader.contains(&expected),
+            "shader must contain `{expected}`"
+        );
+    }
+}
+
+#[test]
 fn diagnostics_pattern_requires_the_explicit_startup_option() {
     let candidate = SurfaceCandidate {
         color_space: SurfaceColorSpace::Srgb,
         format: TextureFormat::Bgra8UnormSrgb,
     };
-    let parameters = |image_dimensions, diagnostics_pattern, ui_centered| {
+    let parameters = |image_dimensions, diagnostics_pattern| {
         shader_parameters(
             test_surface_selection(candidate, HDR_REFERENCE_WHITE_NITS),
             RENDERING_OPTIONS,
@@ -227,23 +380,21 @@ fn diagnostics_pattern_requires_the_explicit_startup_option() {
             (1_920, 1_080),
             None,
             diagnostics_pattern,
-            ui_centered,
         )
     };
 
     assert_eq!(
-        parameters(None, false, true).content_mode,
+        parameters(None, false).content_mode,
         ContentMode::EmptyState
     );
     assert_eq!(
-        parameters(None, true, false).content_mode,
+        parameters(None, true).content_mode,
         ContentMode::DiagnosticsPattern
     );
     assert_eq!(
-        parameters(Some((800, 600)), true, false).content_mode,
+        parameters(Some((800, 600)), true).content_mode,
         ContentMode::DecodedImage
     );
-    assert!(parameters(None, false, true).center_ui);
 }
 
 #[test]
@@ -366,13 +517,14 @@ fn tiled_shader_matches_continuous_sampling_across_boundaries() {
             &queue,
             SurfaceColorSpace::Srgb,
             TextureFormat::Rgba8UnormSrgb,
-            HDR_REFERENCE_WHITE_NITS,
+            OutputLuminance::fixed_white(HDR_REFERENCE_WHITE_NITS),
             BackgroundMode::Black,
             0.0,
             HDR_REFERENCE_WHITE_NITS,
             Some(&fixture),
             None,
             None,
+            &[],
             (IMAGE_WIDTH, IMAGE_HEIGHT),
             (VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
             Some(view),
@@ -382,13 +534,14 @@ fn tiled_shader_matches_continuous_sampling_across_boundaries() {
             &queue,
             SurfaceColorSpace::Srgb,
             TextureFormat::Rgba8UnormSrgb,
-            HDR_REFERENCE_WHITE_NITS,
+            OutputLuminance::fixed_white(HDR_REFERENCE_WHITE_NITS),
             BackgroundMode::Black,
             0.0,
             HDR_REFERENCE_WHITE_NITS,
             None,
             None,
             Some(&cache),
+            &[],
             (IMAGE_WIDTH, IMAGE_HEIGHT),
             (VIEWPORT_WIDTH, VIEWPORT_HEIGHT),
             Some(view),
@@ -441,13 +594,14 @@ fn a_fragment_on_the_far_image_edge_shows_the_background() {
             &queue,
             SurfaceColorSpace::Srgb,
             TextureFormat::Rgba8UnormSrgb,
-            HDR_REFERENCE_WHITE_NITS,
+            OutputLuminance::fixed_white(HDR_REFERENCE_WHITE_NITS),
             BackgroundMode::Black,
             0.0,
             HDR_REFERENCE_WHITE_NITS,
             canonical_pixels,
             None,
             tiled_resources,
+            &[],
             (IMAGE_WIDTH, IMAGE_HEIGHT),
             (VIEWPORT_WIDTH, 1),
             Some(view),
@@ -507,13 +661,14 @@ fn one_to_one_copies_image_pixels_exactly() {
             &queue,
             SurfaceColorSpace::Srgb,
             TextureFormat::Rgba8UnormSrgb,
-            HDR_REFERENCE_WHITE_NITS,
+            OutputLuminance::fixed_white(HDR_REFERENCE_WHITE_NITS),
             BackgroundMode::Black,
             0.0,
             HDR_REFERENCE_WHITE_NITS,
             canonical_pixels,
             None,
             tiled_resources,
+            &[],
             (IMAGE_WIDTH, IMAGE_HEIGHT),
             (VIEWPORT_WIDTH, 1),
             Some(view),
@@ -561,8 +716,10 @@ struct OffscreenRenderRequest<'a> {
     background: BackgroundMode,
     source_peak_nits: f32,
     canonical_pixels: Option<&'a [f32]>,
-    ui_pixel: Option<[f32; 4]>,
+    /// Drawn by egui over the whole viewport.
+    ui_pixel: Option<egui::Color32>,
     tiled_resources: Option<&'a TileCache>,
+    blur_panels: &'a [BlurPanel],
 }
 
 #[derive(Clone, Copy)]
@@ -594,19 +751,33 @@ impl OffscreenTestGpu {
         request: OffscreenRenderRequest<'_>,
         exposure_stops: f32,
     ) -> Vec<[f32; 4]> {
+        self.render_with_output(request, exposure_stops, HDR_REFERENCE_WHITE_NITS)
+    }
+
+    fn render_with_output(
+        &self,
+        request: OffscreenRenderRequest<'_>,
+        exposure_stops: f32,
+        white_nits: f32,
+    ) -> Vec<[f32; 4]> {
         let has_image = request.canonical_pixels.is_some() || request.tiled_resources.is_some();
         render_offscreen_scene(
             &self.device,
             &self.queue,
             request.color_space,
             request.format,
-            request.peak_nits,
+            OutputLuminance {
+                peak_nits: request.peak_nits,
+                white_nits,
+                display_peak_nits: request.peak_nits,
+            },
             request.background,
             exposure_stops,
             request.source_peak_nits,
             request.canonical_pixels,
             request.ui_pixel,
             request.tiled_resources,
+            request.blur_panels,
             (OFFSCREEN_WIDTH, OFFSCREEN_HEIGHT),
             (OFFSCREEN_WIDTH, OFFSCREEN_HEIGHT),
             has_image.then(|| {
@@ -633,10 +804,13 @@ fn offscreen_shader_pixels_match_cpu_reference() {
     assert_exposure_leaves_the_background_unexposed(&gpu);
     assert_transparent_pixels_use_background(&gpu);
     assert_ui_composition_matches_reference(&gpu, &luminance_fixture);
+    assert_translucent_ui_blends_in_linear_light(&gpu);
     assert_sdr_white_matches_reference(&gpu);
+    assert_presentation_white_matches_reference(&gpu, &luminance_fixture);
     assert_sdr_chromatic_fallback_matches_reference(&gpu);
     assert_negative_pixels_match_reference(&gpu);
     assert_measured_linear_peak_reaches_presentation(&gpu);
+    assert_frosted_panels_compress_the_backdrop(&gpu);
 }
 
 fn canonical_luminance_fixture() -> Vec<f32> {
@@ -687,6 +861,7 @@ fn assert_tiled_sampling_matches_canonical(gpu: &OffscreenTestGpu) {
         canonical_pixels: Some(&fixture),
         ui_pixel: None,
         tiled_resources: None,
+        blur_panels: &[],
     });
     let tiled = gpu.render(OffscreenRenderRequest {
         color_space: SurfaceColorSpace::Srgb,
@@ -697,6 +872,7 @@ fn assert_tiled_sampling_matches_canonical(gpu: &OffscreenTestGpu) {
         canonical_pixels: None,
         ui_pixel: None,
         tiled_resources: Some(&tiled_cache),
+        blur_panels: &[],
     });
 
     for (index, (reference, tiled)) in reference.iter().zip(&tiled).enumerate() {
@@ -737,6 +913,7 @@ fn assert_output_transforms_match_reference(gpu: &OffscreenTestGpu, fixture: &[f
             canonical_pixels: Some(fixture),
             ui_pixel: None,
             tiled_resources: None,
+            blur_panels: &[],
         });
         let reference = output_reference(case, 1_000.0);
         for (index, nits) in PATCH_NITS.map(f64::from).into_iter().enumerate() {
@@ -781,6 +958,7 @@ fn assert_exposure_matches_reference(gpu: &OffscreenTestGpu, fixture: &[f32]) {
                     canonical_pixels: Some(fixture),
                     ui_pixel: None,
                     tiled_resources: None,
+                    blur_panels: &[],
                 },
                 exposure_stops,
             );
@@ -853,6 +1031,7 @@ fn assert_hdr_color_mapping_matches_reference(gpu: &OffscreenTestGpu) {
                 canonical_pixels: Some(&fixture),
                 ui_pixel: None,
                 tiled_resources: None,
+                blur_panels: &[],
             });
             let reference = output_reference(case, source_peak_nits);
             for (index, rgb) in colors_nits.into_iter().enumerate() {
@@ -889,6 +1068,7 @@ fn assert_alpha_compositing_matches_reference(gpu: &OffscreenTestGpu) {
         canonical_pixels: Some(&fixture),
         ui_pixel: None,
         tiled_resources: None,
+        blur_panels: &[],
     });
     let reference = output_reference(
         OffscreenOutputCase {
@@ -940,6 +1120,7 @@ fn assert_exposure_leaves_the_background_unexposed(gpu: &OffscreenTestGpu) {
             canonical_pixels: Some(&fixture),
             ui_pixel: None,
             tiled_resources: None,
+            blur_panels: &[],
         },
         EXPOSURE_STOPS,
     );
@@ -989,6 +1170,7 @@ fn assert_transparent_pixels_use_background(gpu: &OffscreenTestGpu) {
             canonical_pixels: Some(&fixture),
             ui_pixel: None,
             tiled_resources: None,
+            blur_panels: &[],
         });
         assert_rgba_close(
             &format!("{background:?} background"),
@@ -1034,12 +1216,58 @@ fn assert_ui_composition_matches_reference(gpu: &OffscreenTestGpu, fixture: &[f3
             background: BackgroundMode::Black,
             source_peak_nits: HLG_PATTERN_SOURCE_PEAK_NITS,
             canonical_pixels: Some(fixture),
-            ui_pixel: Some([1.0; 4]),
+            ui_pixel: Some(egui::Color32::WHITE),
             tiled_resources: None,
+            blur_panels: &[],
         });
         let expected = output_reference(case, HDR_REFERENCE_WHITE_NITS).transform([1.0; 4]);
         assert_rgba_close(
             &format!("{:?} UI pixel", case.color_space),
+            &actual[0],
+            expected,
+            case.tolerance,
+        );
+    }
+}
+
+/// egui premultiplies its sRGB-encoded colors by alpha. Half transparent
+/// white must still add half of UI white in linear light, not the much
+/// darker value that decoding the premultiplied color gives.
+fn assert_translucent_ui_blends_in_linear_light(gpu: &OffscreenTestGpu) {
+    let black = vec![0.0_f32; usize::try_from(OFFSCREEN_WIDTH * OFFSCREEN_HEIGHT * 4).unwrap()];
+    let cases = [
+        OffscreenOutputCase {
+            color_space: SurfaceColorSpace::Bt2100Pq,
+            format: TextureFormat::Rgb10a2Unorm,
+            encoding: OutputEncoding::Pq,
+            peak_nits: 600.0,
+            tolerance: 2.0 / 1_023.0,
+        },
+        OffscreenOutputCase {
+            color_space: SurfaceColorSpace::Srgb,
+            format: TextureFormat::Rgba8UnormSrgb,
+            encoding: OutputEncoding::SdrSrgbHardware,
+            peak_nits: HDR_REFERENCE_WHITE_NITS,
+            tolerance: 1.0 / 255.0,
+        },
+    ];
+    for case in cases {
+        let actual = gpu.render(OffscreenRenderRequest {
+            color_space: case.color_space,
+            format: case.format,
+            peak_nits: case.peak_nits,
+            background: BackgroundMode::Black,
+            source_peak_nits: HDR_REFERENCE_WHITE_NITS,
+            canonical_pixels: Some(&black),
+            ui_pixel: Some(egui::Color32::from_white_alpha(128)),
+            tiled_resources: None,
+            blur_panels: &[],
+        });
+        let half = 128.0 / 255.0;
+        let expected =
+            output_reference(case, HDR_REFERENCE_WHITE_NITS).transform([half, half, half, 1.0]);
+        assert_rgba_close(
+            &format!("{:?} half transparent UI", case.color_space),
             &actual[0],
             expected,
             case.tolerance,
@@ -1076,12 +1304,84 @@ fn assert_sdr_white_matches_reference(gpu: &OffscreenTestGpu) {
             canonical_pixels: Some(&fixture),
             ui_pixel: None,
             tiled_resources: None,
+            blur_panels: &[],
         });
         let reference = output_reference(case, HDR_REFERENCE_WHITE_NITS);
         assert_rgba_close(
             &format!("{:?} SDR white", case.color_space),
             &actual[0],
             reference.transform([1.0; 4]),
+            case.tolerance,
+        );
+    }
+}
+
+/// With a platform SDR white, such as from the Windows brightness slider,
+/// working-space white, HDR highlights and UI white all follow that white.
+fn assert_presentation_white_matches_reference(gpu: &OffscreenTestGpu, fixture: &[f32]) {
+    // White, display peak, source peak and exposure. At +1 EV the patches
+    // land in the middle of the tone curve. The last case is an SDR image on
+    // a dim Windows display with 80-nit white and a 200-nit peak, which used
+    // to fall back to sRGB.
+    for (white_nits, peak_nits, source_peak_nits, exposure_stops) in [
+        (120.0, 600.0, 1_000.0, 0.0),
+        (300.0, 600.0, 1_000.0, 0.0),
+        (300.0, 600.0, 1_000.0, 1.0),
+        (80.0, 200.0, HDR_REFERENCE_WHITE_NITS, 0.0),
+    ] {
+        let case = OffscreenOutputCase {
+            color_space: SurfaceColorSpace::Bt2100Pq,
+            format: TextureFormat::Rgb10a2Unorm,
+            encoding: OutputEncoding::Pq,
+            peak_nits,
+            tolerance: 2.0 / 1_023.0,
+        };
+        let request = OffscreenRenderRequest {
+            color_space: case.color_space,
+            format: case.format,
+            peak_nits,
+            background: BackgroundMode::Black,
+            source_peak_nits,
+            canonical_pixels: Some(fixture),
+            ui_pixel: None,
+            tiled_resources: None,
+            blur_panels: &[],
+        };
+        let context =
+            format!("{white_nits}-nit white, {peak_nits}-nit peak, {exposure_stops:+} EV");
+        let image = gpu.render_with_output(request, exposure_stops, white_nits);
+        let reference = OutputTransform {
+            presentation_white_nits: f64::from(white_nits),
+            exposure_stops: f64::from(exposure_stops),
+            ..output_reference(case, source_peak_nits)
+        };
+        for (index, nits) in PATCH_NITS.map(f64::from).into_iter().enumerate() {
+            let working = nits / f64::from(HDR_REFERENCE_WHITE_NITS);
+            assert_rgba_close(
+                &format!("{context}, patch {nits}"),
+                &image[index],
+                reference.transform([working, working, working, 1.0]),
+                case.tolerance,
+            );
+        }
+
+        // Exposure leaves the UI alone, so its white is the unexposed white.
+        let ui = gpu.render_with_output(
+            OffscreenRenderRequest {
+                ui_pixel: Some(egui::Color32::WHITE),
+                ..request
+            },
+            exposure_stops,
+            white_nits,
+        );
+        let ui_white = OutputTransform {
+            presentation_white_nits: f64::from(white_nits),
+            ..output_reference(case, HDR_REFERENCE_WHITE_NITS)
+        };
+        assert_rgba_close(
+            &format!("{context}, UI pixel"),
+            &ui[0],
+            ui_white.transform([1.0; 4]),
             case.tolerance,
         );
     }
@@ -1115,6 +1415,7 @@ fn assert_sdr_chromatic_fallback_matches_reference(gpu: &OffscreenTestGpu) {
         canonical_pixels: Some(&fixture),
         ui_pixel: None,
         tiled_resources: None,
+        blur_panels: &[],
     });
     let reference = output_reference(case, HDR_REFERENCE_WHITE_NITS);
     assert_rgba_close(
@@ -1166,6 +1467,7 @@ fn assert_negative_pixels_match_reference(gpu: &OffscreenTestGpu) {
             canonical_pixels: Some(&fixture),
             ui_pixel: None,
             tiled_resources: None,
+            blur_panels: &[],
         });
         let reference = output_reference(case, HDR_REFERENCE_WHITE_NITS);
         for (index, patch) in patches.into_iter().enumerate() {
@@ -1223,7 +1525,9 @@ fn assert_measured_linear_peak_reaches_presentation(gpu: &OffscreenTestGpu) {
     let patches: Vec<[f64; 4]> = image
         .store
         .coarse_pixels()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|pixel| std::array::from_fn(|c| f64::from(pixel[c])))
         .collect();
     let reference = output_reference(case, MEASURED_PEAK_NITS);
@@ -1245,6 +1549,7 @@ fn assert_measured_linear_peak_reaches_presentation(gpu: &OffscreenTestGpu) {
         canonical_pixels: Some(image.store.coarse_pixels()),
         ui_pixel: None,
         tiled_resources: None,
+        blur_panels: &[],
     });
     for (pixel, patch) in actual.iter().zip(patches) {
         assert_rgba_close(
@@ -1256,11 +1561,86 @@ fn assert_measured_linear_peak_reaches_presentation(gpu: &OffscreenTestGpu) {
     }
 }
 
+/// Under a panel the image is replaced by its blurred backdrop, whose
+/// brightest channel is compressed toward 0.6 of reference white. A fading
+/// panel mixes both before tone mapping.
+fn assert_frosted_panels_compress_the_backdrop(gpu: &OffscreenTestGpu) {
+    const LEVEL: f32 = 4.0;
+    const PEAK: f64 = 0.6;
+    let compress = |level: f64| level * PEAK / (PEAK + level);
+    let panel = |opacity| BlurPanel {
+        left: 0.0,
+        top: 0.0,
+        right: 4.0,
+        bottom: 2.0,
+        corner_radius: 0.0,
+        opacity,
+    };
+    let case = OffscreenOutputCase {
+        color_space: SurfaceColorSpace::Srgb,
+        format: TextureFormat::Rgba8UnormSrgb,
+        encoding: OutputEncoding::SdrSrgbHardware,
+        peak_nits: HDR_REFERENCE_WHITE_NITS,
+        tolerance: 2.0 / 255.0,
+    };
+    let source_peak_nits = LEVEL * HDR_REFERENCE_WHITE_NITS;
+    let reference = output_reference(case, source_peak_nits);
+    let grey = |level: f64| reference.transform([level, level, level, 1.0]);
+    let uniform = |level: f32, alpha: f32| {
+        [level, level, level, alpha]
+            .repeat(usize::try_from(OFFSCREEN_WIDTH * OFFSCREEN_HEIGHT).unwrap())
+    };
+    let render = |pixels: &[f32], background, panels: &[BlurPanel]| {
+        gpu.render(OffscreenRenderRequest {
+            color_space: case.color_space,
+            format: case.format,
+            peak_nits: case.peak_nits,
+            background,
+            source_peak_nits,
+            canonical_pixels: Some(pixels),
+            ui_pixel: None,
+            tiled_resources: None,
+            blur_panels: panels,
+        })
+    };
+
+    let image = uniform(LEVEL, 1.0);
+    let level = f64::from(LEVEL);
+    let frosted = render(&image, BackgroundMode::Black, &[panel(1.0)]);
+    assert_rgba_close(
+        "under the panel",
+        &frosted[2],
+        grey(compress(level)),
+        case.tolerance,
+    );
+    assert_rgba_close("beside the panel", &frosted[5], grey(level), case.tolerance);
+
+    let fading = render(&image, BackgroundMode::Black, &[panel(0.5)]);
+    let mixed = 0.5 * level + 0.5 * compress(level);
+    assert_rgba_close(
+        "under a fading panel",
+        &fading[2],
+        grey(mixed),
+        case.tolerance,
+    );
+
+    // A blurred checkerboard is its mean grey.
+    let transparent = uniform(0.0, 0.0);
+    let checker = render(&transparent, BackgroundMode::Checkerboard, &[panel(1.0)]);
+    assert_rgba_close(
+        "over the checkerboard",
+        &checker[2],
+        grey(compress(0.25)),
+        case.tolerance,
+    );
+}
+
 fn output_reference(case: OffscreenOutputCase, source_peak_nits: f32) -> OutputTransform {
     OutputTransform {
         encoding: case.encoding,
         source_peak: SourceIntensityTarget::new(f64::from(source_peak_nits)).unwrap(),
         output_peak: OutputPeak::new(f64::from(case.peak_nits)).unwrap(),
+        presentation_white_nits: f64::from(HDR_REFERENCE_WHITE_NITS),
         exposure_stops: 0.0,
     }
 }
@@ -1280,13 +1660,14 @@ fn render_offscreen_scene(
     queue: &wgpu::Queue,
     color_space: SurfaceColorSpace,
     format: TextureFormat,
-    peak_nits: f32,
+    output: OutputLuminance,
     background: BackgroundMode,
     exposure_stops: f32,
     source_peak_nits: f32,
     canonical_pixels: Option<&[f32]>,
-    ui_pixel: Option<[f32; 4]>,
+    ui_pixel: Option<egui::Color32>,
     tiled_resources: Option<&TileCache>,
+    blur_panels: &[BlurPanel],
     image_dimensions: (u32, u32),
     viewport_dimensions: (u32, u32),
     view_transform: Option<ViewTransform>,
@@ -1319,19 +1700,21 @@ fn render_offscreen_scene(
         mipmap_filter: wgpu::MipmapFilterMode::Linear,
         ..Default::default()
     });
-    let ui_pixel = ui_pixel.unwrap_or([0.0; 4]);
-    let ui_texture = create_ui_texture(device, queue, &ui_pixel, 1, 1).unwrap();
-    assert_eq!(ui_texture.mip_level_count(), 1);
+    // A new UI layer is transparent until egui draws into it.
+    let mut ui_layer = crate::gpu::egui_layer::EguiLayer::new(device, 1, 1);
+    if let Some(color) = ui_pixel {
+        let size = [viewport_width, viewport_height];
+        ui_layer.render(device, queue, egui_frame(size, color), size);
+    }
     let has_image = canonical_pixels.is_some() || tiled_resources.is_some();
     let mut params = shader_parameters(
-        test_surface_selection(candidate, peak_nits),
+        test_surface_selection_with_output(candidate, output),
         rendering_options,
         has_image.then_some(image_dimensions),
         source_peak_nits,
         viewport_dimensions,
         view_transform,
         true,
-        false,
     );
     let fallback_tile_cache;
     let selected_tile_cache = if let Some(tile_cache) = tiled_resources {
@@ -1342,7 +1725,7 @@ fn render_offscreen_scene(
         fallback_tile_cache = TileCache::fallback(device);
         &fallback_tile_cache
     };
-    let presentation = PresentationResources::new(
+    let mut presentation = PresentationResources::new(
         device,
         candidate.format,
         params,
@@ -1350,8 +1733,17 @@ fn render_offscreen_scene(
             coarse_texture: &coarse_texture,
             tile_cache: selected_tile_cache,
             resampled_texture: &coarse_texture,
-            ui_texture: &ui_texture,
+            ui_texture: ui_layer.texture(),
             image_sampler: &image_sampler,
+        },
+    );
+    presentation.set_blur_panels(
+        queue,
+        BlurPanels {
+            panels: blur_panels.to_vec(),
+            // A small blur keeps the checked pixels away from the edges of
+            // the 7x2 image.
+            radius: 0.5,
         },
     );
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -1430,12 +1822,35 @@ fn render_offscreen_scene(
     pixels
 }
 
+/// One egui pass that fills the whole viewport with `color`.
+#[expect(clippy::cast_precision_loss)] // A test viewport of a few pixels.
+fn egui_frame(size: [u32; 2], color: egui::Color32) -> UiFrame {
+    let ctx = egui::Context::default();
+    let screen =
+        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0] as f32, size[1] as f32));
+    let input = egui::RawInput {
+        screen_rect: Some(screen),
+        ..egui::RawInput::default()
+    };
+    let output = ctx.run_ui(input, |ui| {
+        // Larger than the screen, so its antialiased edges lie outside.
+        ui.painter().rect_filled(screen.expand(4.0), 0.0, color);
+    });
+    UiFrame {
+        primitives: ctx.tessellate(output.shapes, output.pixels_per_point),
+        textures_delta: output.textures_delta,
+        pixels_per_point: output.pixels_per_point,
+    }
+}
+
 #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)] // Packed values are at most ten bits. Decoded sRGB fits f32.
 fn decode_readback_row(bytes: &[u8], format: TextureFormat, width: u32) -> Vec<[f32; 4]> {
     let width = width as usize;
     match format {
         TextureFormat::Rgba8UnormSrgb => bytes[..width * 4]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|pixel| {
                 let encoded =
                     [pixel[0], pixel[1], pixel[2]].map(|channel| f64::from(channel) / 255.0);
@@ -1448,9 +1863,11 @@ fn decode_readback_row(bytes: &[u8], format: TextureFormat, width: u32) -> Vec<[
             })
             .collect(),
         TextureFormat::Rgb10a2Unorm => bytes[..width * 4]
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|pixel| {
-                let packed = u32::from_le_bytes(pixel.try_into().unwrap());
+                let packed = u32::from_le_bytes(*pixel);
                 [
                     (packed & 0x3ff) as f32 / 1_023.0,
                     ((packed >> 10) & 0x3ff) as f32 / 1_023.0,

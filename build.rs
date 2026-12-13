@@ -1,5 +1,5 @@
 // Icon embedded in the Windows executable.
-const ICON_PATH: &str = "assets/icons/io.github.andrinbr.xl_view.ico";
+const ICON_PATH: &str = "assets/icons/io.github.andrinbr.xl-view.ico";
 
 fn main() {
     // Rebuild the Windows resources when the icon changes.

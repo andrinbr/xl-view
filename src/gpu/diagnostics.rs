@@ -216,7 +216,7 @@ pub(super) fn startup_report(
     writeln!(report, "Surface usages: {:?}", capabilities.usages).unwrap();
     writeln!(
         report,
-        "Application reference white: {HDR_REFERENCE_WHITE_NITS:.0} nits"
+        "Working reference white: {HDR_REFERENCE_WHITE_NITS:.0} nits"
     )
     .unwrap();
     writeln!(
@@ -227,17 +227,29 @@ pub(super) fn startup_report(
     // These normalized rows have identical meaning on every platform. The raw
     // block below retains the provider-specific evidence used to derive them.
     match selection.display_target() {
-        Ok(peak_nits) => {
-            writeln!(report, "Display target peak: {peak_nits:.3} nits").unwrap();
+        Ok(target) => {
+            writeln!(
+                report,
+                "Display target peak: {:.3} nits",
+                target.display_peak_nits
+            )
+            .unwrap();
         }
         Err(reason) => {
             writeln!(report, "Display target peak: unavailable ({reason})").unwrap();
         }
     }
+    let output = selection.output_luminance();
     writeln!(
         report,
         "Output mapping target peak: {:.3} nits",
-        selection.output_peak_nits()
+        output.peak_nits
+    )
+    .unwrap();
+    writeln!(
+        report,
+        "Presentation reference white: {:.3} nits",
+        output.white_nits
     )
     .unwrap();
     writeln!(report, "HDR metadata: {hdr_metadata_status}").unwrap();

@@ -158,6 +158,9 @@ pub struct OutputTransform {
     /// The presentation peak, as `DecodedImage::source_peak`, not the header target.
     pub source_peak: SourceIntensityTarget,
     pub output_peak: OutputPeak,
+    /// The luminance the output shows working-space white at, in cd/m². It is
+    /// [`HDR_REFERENCE_WHITE_NITS`] unless the platform sets an SDR white.
+    pub presentation_white_nits: f64,
     /// Exposure in photographic stops, applied in linear light.
     pub exposure_stops: f64,
 }
@@ -179,10 +182,14 @@ impl OutputTransform {
     }
 
     fn mapped_bt2020_nits(self, working: [f64; 3]) -> [f64; 3] {
-        let reference_white = f64::from(HDR_REFERENCE_WHITE_NITS);
-        let nits = working.map(|channel| channel * reference_white);
+        let white = self.presentation_white_nits;
+        let nits = working.map(|channel| channel * white);
+        // The source peak is relative to the working space's reference white,
+        // so it scales with the presentation white like the pixels do.
+        let white_scale = white / f64::from(HDR_REFERENCE_WHITE_NITS);
         let source_peak =
-            (self.source_peak.nits() * exposure_scale(self.exposure_stops)).max(reference_white);
+            (self.source_peak.nits() * white_scale * exposure_scale(self.exposure_stops))
+                .max(white);
         let output_peak = self.output_peak.nits();
         tone_map_bt2020_max_rgb(nits, source_peak, output_peak)
     }
@@ -457,7 +464,7 @@ fn gamut_map_bt2020_to_bt709_ictcp_hard(rgb_nits: [f64; 3], upper: f64) -> [f64;
     // nonlinear, so that is not guaranteed globally. Keeping only confirmed
     // in-cube samples makes this safe.
     for _ in 0..ICTCP_GAMUT_SEARCH_ITERATIONS {
-        let scale = (inside + outside) * 0.5;
+        let scale = f64::midpoint(inside, outside);
         let candidate = [ictcp[0], ictcp[1] * scale, ictcp[2] * scale];
         let bt709 = multiply(BT2020_TO_BT709, ictcp_to_bt2020_nits(candidate));
         if rgb_is_within_cube(bt709, upper) {
@@ -635,6 +642,7 @@ mod tests {
             encoding,
             source_peak: SourceIntensityTarget::new(source).unwrap(),
             output_peak: OutputPeak::new(output).unwrap(),
+            presentation_white_nits: f64::from(HDR_REFERENCE_WHITE_NITS),
             exposure_stops: 0.0,
         }
     }
@@ -981,6 +989,32 @@ mod tests {
         let highlight = sdr_transform.transform([0.75, 0.75, 0.75, 1.0])[0];
         let white = sdr_transform.transform([1.0, 1.0, 1.0, 1.0])[0];
         assert!(gray[0] < highlight && highlight < white && white <= 1.0);
+    }
+
+    #[test]
+    fn presentation_white_scales_pixels_and_source_peak_together() {
+        let nits = |transform: OutputTransform, working: f64| {
+            pq_eotf_f64(transform.transform([working, working, working, 1.0])[0]) * 10_000.0
+        };
+        // An 812-nit image, four times reference white, shown at a 100-nit
+        // white peaks at 400 nits. That fits a 600-nit display untouched.
+        let dim = OutputTransform {
+            presentation_white_nits: 100.0,
+            ..transform(OutputEncoding::Pq, 812.0, 600.0)
+        };
+        assert_near(nits(dim, 1.0), 100.0, 1.0e-3);
+        assert_near(nits(dim, 4.0), 400.0, 1.0e-3);
+
+        // At a 300-nit white it peaks at 1,200 nits, above a 1,000-nit
+        // display. Highlights roll off toward the display peak instead of
+        // clipping, as an unscaled 812-nit source peak would make them.
+        let bright = OutputTransform {
+            presentation_white_nits: 300.0,
+            ..transform(OutputEncoding::Pq, 812.0, 1_000.0)
+        };
+        assert_near(nits(bright, 1.0), 300.0, 1.0e-3);
+        assert!(nits(bright, 3.5) < 995.0);
+        assert_near(nits(bright, 4.0), 1_000.0, 1.0e-2);
     }
 
     #[test]

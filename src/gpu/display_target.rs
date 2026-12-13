@@ -2,7 +2,6 @@
 
 use std::fmt;
 
-#[cfg(any(test, target_os = "windows", target_os = "linux"))]
 use xl_view::color::HDR_REFERENCE_WHITE_NITS;
 
 /// PQ reference white used to convert macOS EDR headroom to absolute luminance.
@@ -43,18 +42,43 @@ pub(crate) enum HdrUnavailableReason {
 impl fmt::Display for HdrUnavailableReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::DisplayReportsSdr => "display reports no usable HDR headroom",
+            Self::DisplayReportsSdr => "display is in SDR mode",
             #[cfg(target_os = "linux")]
-            Self::MissingColorManagement => "color-management-v1 is unavailable",
-            Self::MissingDisplayInformation => "display luminance information is unavailable",
-            Self::InvalidLuminance => "display luminance information is invalid",
+            Self::MissingColorManagement => "compositor lacks color management",
+            Self::MissingDisplayInformation => "display brightness unknown",
+            Self::InvalidLuminance => "display brightness invalid",
             #[cfg(target_os = "linux")]
-            Self::OutputUnmatched => "window monitor does not match a Wayland output",
+            Self::OutputUnmatched => "display not identified",
         })
     }
 }
 
-pub(super) type HdrTarget = Result<f32, HdrUnavailableReason>;
+/// The luminance range an output presents the working space in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[expect(clippy::struct_field_names)] // The unit stays in each name, as everywhere else.
+pub(super) struct OutputLuminance {
+    /// The peak the output is mapped to. The tone mapper and HDR metadata use it.
+    pub(super) peak_nits: f32,
+    /// The luminance of working-space white, which UI white also uses.
+    pub(super) white_nits: f32,
+    /// The peak the display reports, shown in the sidebar and diagnostics.
+    /// It differs from `peak_nits` only where the compositor rescales the
+    /// output, as on Wayland.
+    pub(super) display_peak_nits: f32,
+}
+
+impl OutputLuminance {
+    /// Presents working-space white at its own 203-nit reference white.
+    pub(super) const fn fixed_white(peak_nits: f32) -> Self {
+        Self {
+            peak_nits,
+            white_nits: HDR_REFERENCE_WHITE_NITS,
+            display_peak_nits: peak_nits,
+        }
+    }
+}
+
+pub(super) type HdrTarget = Result<OutputLuminance, HdrUnavailableReason>;
 
 #[cfg(target_os = "windows")]
 pub(super) struct DisplayTargetProvider;
@@ -79,14 +103,6 @@ impl DisplayTargetProvider {
     }
 }
 
-#[cfg(any(test, target_os = "windows", target_os = "linux"))]
-fn target_above_reference_white(peak_nits: f32) -> HdrTarget {
-    if peak_nits <= HDR_REFERENCE_WHITE_NITS {
-        return Err(HdrUnavailableReason::DisplayReportsSdr);
-    }
-    Ok(peak_nits)
-}
-
 #[cfg(any(test, target_os = "windows"))]
 pub(super) fn windows_target(
     hdr_active: Option<bool>,
@@ -109,7 +125,15 @@ pub(super) fn windows_target(
     if max_nits <= sdr_white_nits {
         return Err(HdrUnavailableReason::DisplayReportsSdr);
     }
-    target_above_reference_white(max_nits)
+    // Windows shows SDR content at the white level of its brightness slider.
+    // Working-space white goes there too, so images and UI match the desktop.
+    // Headroom is measured from that white, which makes a fixed 203-nit floor
+    // unnecessary.
+    Ok(OutputLuminance {
+        peak_nits: max_nits,
+        white_nits: sdr_white_nits,
+        display_peak_nits: max_nits,
+    })
 }
 
 #[cfg(any(test, target_os = "macos"))]
@@ -132,7 +156,7 @@ pub(super) fn macos_target(
     if !peak_nits.is_finite() {
         return Err(HdrUnavailableReason::InvalidLuminance);
     }
-    Ok(peak_nits)
+    Ok(OutputLuminance::fixed_white(peak_nits))
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -144,7 +168,17 @@ pub(super) fn wayland_target(reference_lum: u32, max_lum: u32) -> HdrTarget {
     if max_lum <= reference_lum {
         return Err(HdrUnavailableReason::DisplayReportsSdr);
     }
-    target_above_reference_white(max_lum as f32)
+    // The compositor shows the surface's 203-nit PQ reference white at the
+    // output's reference white and scales everything else by the same factor.
+    // So white stays at 203 nits here, and the peak is the display's headroom
+    // above its white, counted from 203 nits. A low reference white could ask
+    // for more than the 10,000 nits PQ can encode.
+    let headroom = max_lum as f32 / reference_lum as f32;
+    Ok(OutputLuminance {
+        peak_nits: (HDR_REFERENCE_WHITE_NITS * headroom).min(xl_view::color::PQ_PEAK_NITS),
+        white_nits: HDR_REFERENCE_WHITE_NITS,
+        display_peak_nits: max_lum as f32,
+    })
 }
 
 #[cfg(test)]
@@ -188,22 +222,26 @@ mod tests {
             HdrUnavailableReason::DisplayReportsSdr
         );
         assert_eq!(
-            reason(windows_target(Some(true), Some(100.0), Some(203.0))),
+            reason(windows_target(Some(true), Some(300.0), Some(250.0))),
             HdrUnavailableReason::DisplayReportsSdr
         );
     }
 
     #[test]
-    #[expect(clippy::float_cmp)] // These normalization cases are exactly representable.
-    fn windows_reference_white_is_validation_only() {
-        let first = windows_target(Some(true), Some(100.0), Some(600.0)).unwrap();
-        let second = windows_target(Some(true), Some(300.0), Some(600.0)).unwrap();
-        assert_eq!(first, second);
-        assert_eq!(first, 600.0);
+    fn windows_presents_working_white_at_the_sdr_white_level() {
+        for (sdr_white_nits, max_nits) in [(100.0, 600.0), (300.0, 600.0), (80.0, 200.0)] {
+            assert_eq!(
+                windows_target(Some(true), Some(sdr_white_nits), Some(max_nits)),
+                Ok(OutputLuminance {
+                    peak_nits: max_nits,
+                    white_nits: sdr_white_nits,
+                    display_peak_nits: max_nits,
+                })
+            );
+        }
     }
 
     #[test]
-    #[expect(clippy::float_cmp)] // The headroom fixtures have exact binary products.
     fn macos_bootstraps_with_potential_and_maps_pq_from_100_nits() {
         assert_eq!(
             reason(macos_target(Some(1.0), Some(2.0))),
@@ -231,15 +269,21 @@ mod tests {
             reason(macos_target(Some(2.0), Some(f32::MAX))),
             HdrUnavailableReason::InvalidLuminance
         );
-        assert_eq!(macos_target(Some(2.0), Some(1.0)).unwrap(), 100.0);
-        assert_eq!(macos_target(Some(2.0), Some(0.0)).unwrap(), 100.0);
-        assert_eq!(macos_target(Some(4.0), Some(2.0)).unwrap(), 200.0);
-        assert_eq!(macos_target(Some(4.0), Some(1.5)).unwrap(), 150.0);
+        for (potential, current, peak_nits) in [
+            (2.0, 1.0, 100.0),
+            (2.0, 0.0, 100.0),
+            (4.0, 2.0, 200.0),
+            (4.0, 1.5, 150.0),
+        ] {
+            assert_eq!(
+                macos_target(Some(potential), Some(current)),
+                Ok(OutputLuminance::fixed_white(peak_nits))
+            );
+        }
     }
 
     #[test]
-    #[expect(clippy::float_cmp)] // Integer protocol luminances convert exactly here.
-    fn wayland_uses_integer_luminance_and_fixed_white() {
+    fn wayland_maps_to_the_headroom_above_the_compositor_white() {
         assert_eq!(
             reason(wayland_target(0, 600)),
             HdrUnavailableReason::InvalidLuminance
@@ -248,13 +292,22 @@ mod tests {
             reason(wayland_target(600, 600)),
             HdrUnavailableReason::DisplayReportsSdr
         );
-        assert_eq!(
-            reason(wayland_target(100, 203)),
-            HdrUnavailableReason::DisplayReportsSdr
-        );
-        let first = wayland_target(100, 600).unwrap();
-        let second = wayland_target(300, 600).unwrap();
-        assert_eq!(first, second);
-        assert_eq!(first, 600.0);
+        // The peak is 203 nits times peak / white. The last case would be
+        // 22,736 nits, which PQ cannot encode.
+        for (reference_lum, max_lum, peak_nits) in [
+            (100, 600_u16, 1_218.0),
+            (300, 600, 406.0),
+            (80, 200, 507.5),
+            (5, 560, 10_000.0),
+        ] {
+            assert_eq!(
+                wayland_target(reference_lum, u32::from(max_lum)),
+                Ok(OutputLuminance {
+                    peak_nits,
+                    white_nits: HDR_REFERENCE_WHITE_NITS,
+                    display_peak_nits: f32::from(max_lum),
+                })
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "xl-view"
-version = "0.5.0"
+version = "0.6.0"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -22,38 +22,44 @@ resolver = "3"
 [workspace.package]
 authors = ["Andrin Brunner"]
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.100"
 license = "GPL-3.0-only"
 repository = "https://github.com/andrinbr/xl-view"
 
 [dependencies]
 # Already part of jxl's "brotli" feature. Used directly to decompress gain map
 # boxes within a byte limit.
-brotli-decompressor = "6.3.1"
+brotli-decompressor = "6.4.2"
 bytemuck = "1.25.2"
-clap = { version = "4.6.7", features = ["derive"] }
-fontdue = { version = "0.9.5", default-features = false, features = ["std"] }
+clap = { version = "4.6.10", features = ["derive"] }
+# egui-wgpu's defaults turn on every wgpu backend plus WebGL. Keep them off.
+egui = { version = "0.38.0", default-features = false }
+egui-wgpu = { version = "0.38.0", default-features = false }
+# With "subset", only the icons named in the UI's theme are embedded
+egui-phosphor = { version = "0.15.0", default-features = false, features = [
+    "subset",
+] }
 half = "2.7.1"
 jxl = { version = "=0.8.0", features = ["brotli"] }
 kamadak-exif = "0.6.2"
-moxcms = { version = "=0.9.2", features = ["extended_range"] }
-pollster = "1.0.1"
+moxcms = { version = "=0.9.3", features = ["extended_range"] }
+pollster = "1.0.3"
 quick-xml = "0.42.0"
 rayon = "1.12.0"
-resvg = { version = "0.50.0", default-features = false }
+resvg = { version = "0.51.0", default-features = false }
 rfd = { version = "0.18.0", default-features = false, features = [
     "wayland",
     "xdg-portal",
 ] }
-sysinfo = { version = "0.40.3", default-features = false, features = ["system"] }
+sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 thiserror = "2.0.21"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 # Converts the `file:` URIs of dropped files to paths.
-url = "2.5.8"
+url = "2.5.9"
 # winit 0.31 is still in beta. Keep winit and the direct winit-* dependencies below
 # pinned to the same exact pre-release.
-winit = { version = "=0.31.0-beta.4", default-features = false, features = [
+winit = { version = "=0.31.0-beta.5", default-features = false, features = [
     "wayland",
     "wayland-csd-adwaita",
     "wayland-dlopen",
@@ -92,7 +98,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "NSString",
     "block2",
 ] }
-winit-common = { version = "=0.31.0-beta.4", features = [
+winit-common = { version = "=0.31.0-beta.5", features = [
     "foundation",
 ] }
 winit-macos-open = { path = "crates/winit-macos-open" }

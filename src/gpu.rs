@@ -4,6 +4,7 @@
 
 mod diagnostics;
 mod display_target;
+mod egui_layer;
 mod hdr_metadata;
 mod mip;
 mod output;
@@ -13,17 +14,17 @@ mod surface;
 #[cfg(test)]
 mod test_utils;
 mod tiles;
-mod ui;
 mod upload;
 mod view;
 
+pub use egui_layer::UiFrame;
+pub use presentation::BlurPanel;
 use std::sync::{Arc, Mutex, MutexGuard};
 pub(crate) use surface::{
     DisplayRefresh, GpuInitializationError, GpuOperationError, SurfaceCapabilities,
     gain_map_rendition,
 };
-pub use surface::{GpuFailure, GpuState};
-pub(super) use ui::{OverlayRow, OverlaySection};
+pub use surface::{GpuFailure, GpuState, MAX_EXPOSURE_STOPS};
 use winit::window::Window;
 
 use crate::cli::{BackgroundMode, OutputMode};

@@ -14,8 +14,11 @@ use xl_view::decode::{
 use xl_view::units::milliseconds;
 
 use super::decoded_cache::{CachedDecodedImage, DecodedImageCache};
-use super::files::{FolderDirection, FolderReadError, NeighborPaths, file_name};
-use super::overlay::{DecodeTiming, LoadedImageSummary};
+use super::files::{
+    FolderDirection, FolderReadError, NeighborPaths, file_name, io_failure_reason, open_failure,
+};
+use super::info::{DecodeTiming, LoadedImageSummary};
+use crate::ui::Notice;
 
 const PREFETCH_DELAY: Duration = Duration::from_millis(250);
 
@@ -96,7 +99,7 @@ impl DecodeQueue for DecodeCoordinator {
 /// generations independently invalidate their corresponding asynchronous
 /// results, while `current_image_presentation` belongs to the committed image.
 ///
-/// Gain map files show their SDR base image until the display is known to be
+/// Gain map files show their SDR image until the display is known to be
 /// HDR. `rendition` follows the display, and a shown image of the other
 /// rendition is decoded again and swapped in place.
 pub(super) struct ImageSession {
@@ -115,7 +118,11 @@ pub(super) struct ImageSession {
     /// Stops retrying a swap of the shown image after it failed once.
     rendition_swap_failed: bool,
     selection_generation: u64,
+    /// What is in progress, such as opening a file. Only the window title
+    /// shows it.
     status_message: Option<String>,
+    /// Waits here until the UI takes it.
+    notice: Option<Notice>,
 }
 
 /// Request identity that moves through selection, decoding, and GPU install.
@@ -307,6 +314,7 @@ impl ImageSession {
             rendition_swap_failed: false,
             selection_generation: 0,
             status_message: None,
+            notice: None,
         }
     }
 
@@ -392,7 +400,7 @@ impl ImageSession {
                     %error,
                     "failed to identify image source"
                 );
-                self.status_message = Some(format!("Failed to open {display_name}: {error}"));
+                self.fail(open_failure(&path, decode_failure_reason(&error)));
                 self.pending_open = None;
                 return SelectionEffect::StatusChanged;
             }
@@ -477,7 +485,10 @@ impl ImageSession {
         } else {
             DecodeTiming::Measured(decode_time)
         };
-        let summary = LoadedImageSummary::from_decoded(&path, &cached.image, decode_timing);
+        // The key holds the size of the file that was decoded. Decoding checks
+        // that the file still has that size.
+        let summary =
+            LoadedImageSummary::from_decoded(&path, key.source_len, &cached.image, decode_timing);
         let decoded_image = retain_decoded_image.then(|| Arc::clone(&cached.image));
         tracing::info!(
             path = %path.display(),
@@ -517,17 +528,26 @@ impl ImageSession {
         self.schedule_neighbor_prefetch(key, path, direction);
     }
 
-    pub(super) fn reject_install(
-        &mut self,
-        install: &PendingImageInstall,
-        error: &impl std::fmt::Display,
-    ) {
-        self.status_message = Some(format!(
-            "Failed to display {}: {error}",
-            file_name(install.path())
-        ));
-        self.rendition_swap_failed |= install.context.rendition_swap;
+    /// The caller logs the GPU error. It is too technical for the toast.
+    pub(super) fn reject_install(&mut self, install: &PendingImageInstall) {
+        if install.context.rendition_swap {
+            self.fail_rendition_swap(install.path());
+        } else {
+            self.fail(format!("Failed to display {}", file_name(install.path())));
+        }
         self.cancel_pending_presentation();
+    }
+
+    /// The shown image stays, in the rendition for the previous display. No
+    /// swap is tried again until the display changes. The progress in the
+    /// title is left alone, as a swap shows none and a search for the next
+    /// image may be in progress.
+    fn fail_rendition_swap(&mut self, path: &Path) {
+        self.rendition_swap_failed = true;
+        self.notify(Notice::error(format!(
+            "Failed to update {} for this display",
+            file_name(path)
+        )));
     }
 
     /// Starts a plan for the image just installed. Every plan gets its own
@@ -711,7 +731,7 @@ impl ImageSession {
         direction: FolderDirection,
     ) -> Option<NavigationRequest> {
         let Some(current_path) = self.current_path.clone() else {
-            self.status_message = Some("Open an image before navigating its folder".to_owned());
+            self.notify(Notice::info("Open an image first"));
             return None;
         };
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
@@ -735,8 +755,10 @@ impl ImageSession {
             %error,
             "failed to start folder navigation"
         );
+        // The error is about the thread, not the folder, so only the log
+        // shows it.
         if request.generation == self.navigation_generation {
-            self.status_message = Some(format!("Failed to inspect the image folder: {error}"));
+            self.fail("Failed to inspect the image folder".to_owned());
         }
     }
 
@@ -753,8 +775,12 @@ impl ImageSession {
         match result {
             Ok(Some(path)) => NavigationEffect::Select { path, direction },
             Ok(None) => {
-                self.status_message =
-                    Some(format!("No {} image in this folder", direction.as_str()));
+                // The search is over, so its progress goes from the title.
+                self.status_message = None;
+                self.notify(Notice::info(format!(
+                    "No {} image in this folder",
+                    direction.as_str()
+                )));
                 NavigationEffect::StatusChanged
             }
             Err(error) => {
@@ -764,7 +790,10 @@ impl ImageSession {
                     %error,
                     "failed to inspect the image folder"
                 );
-                self.status_message = Some(format!("Failed to inspect the image folder: {error}"));
+                self.fail(format!(
+                    "Failed to inspect the image folder: {}",
+                    error.reason()
+                ));
                 NavigationEffect::StatusChanged
             }
         }
@@ -864,7 +893,7 @@ impl ImageSession {
                     "rendition swap failed. Keeping the shown image"
                 );
                 self.pending_open = None;
-                self.rendition_swap_failed = true;
+                self.fail_rendition_swap(&completion.path);
                 DecodeEffect::None
             }
             Err(error) if is_current => {
@@ -956,7 +985,6 @@ impl ImageSession {
         decode_time: Duration,
         error: &DecodeError,
     ) {
-        let name = file_name(path);
         tracing::warn!(
             path = %path.display(),
             purpose = "demand",
@@ -967,7 +995,7 @@ impl ImageSession {
             "image decode failed"
         );
         self.pending_open = None;
-        self.status_message = Some(format!("Failed to open {name}: {error}"));
+        self.fail(open_failure(path, decode_failure_reason(error)));
         self.cancel_pending_presentation();
     }
 
@@ -987,8 +1015,21 @@ impl ImageSession {
         self.status_message.as_deref()
     }
 
-    pub(super) fn set_status_message(&mut self, message: impl Into<String>) {
-        self.status_message = Some(message.into());
+    /// Shows `notice` in a toast, in place of any notice not yet taken.
+    pub(super) fn notify(&mut self, notice: Notice) {
+        self.notice = Some(notice);
+    }
+
+    /// Ends what is in progress with an error. The title no longer shows the
+    /// progress, and the error shows in a toast.
+    fn fail(&mut self, error: String) {
+        self.status_message = None;
+        self.notify(Notice::error(error));
+    }
+
+    /// The notice for the UI to show, once.
+    pub(super) fn take_notice(&mut self) -> Option<Notice> {
+        self.notice.take()
     }
 
     pub(super) fn take_decoded_image(&mut self) -> Option<Arc<DecodedImage>> {
@@ -1030,6 +1071,32 @@ fn ordered_neighbor_paths(
     match direction {
         Some(FolderDirection::Previous) => [neighbors.previous, neighbors.next],
         Some(FolderDirection::Next) | None => [neighbors.next, neighbors.previous],
+    }
+}
+
+/// A short reason for a failed open, for a toast. It follows the wording of
+/// the error's own message, without paths and sizes. The log keeps the full
+/// error.
+fn decode_failure_reason(error: &DecodeError) -> &'static str {
+    match error {
+        DecodeError::SourceMetadata { source, .. } | DecodeError::Read { source, .. } => {
+            io_failure_reason(source)
+        }
+        DecodeError::SourceChanged { .. } => "the file changed while it was being opened",
+        DecodeError::Decoder(_) => "invalid or unsupported JPEG XL data",
+        DecodeError::DecoderMemoryLimit { .. }
+        | DecodeError::OutputMemoryLimit { .. }
+        | DecodeError::PrefetchTooLarge { .. } => "memory limit exceeded",
+        DecodeError::OutputAllocation { .. } | DecodeError::ScratchAllocation { .. } => {
+            "out of memory"
+        }
+        DecodeError::InvalidDimensions { .. } => "invalid image dimensions",
+        DecodeError::SizeOverflow => "the image is too large",
+        DecodeError::UnsupportedExtraChannel(_) => "unsupported extra channel",
+        DecodeError::UnsupportedAssociatedAlphaEncoding => "unsupported alpha encoding",
+        DecodeError::NonFiniteOutput => "color conversion failed",
+        DecodeError::UnsupportedColorProfile(_) => "unsupported color profile",
+        DecodeError::Canceled => "decoding was canceled",
     }
 }
 

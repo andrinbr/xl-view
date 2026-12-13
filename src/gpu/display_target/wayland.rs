@@ -35,6 +35,10 @@ struct WaylandLuminances {
     minimum_nits_times_10000: u32,
     maximum_nits: u32,
     reference_white_nits: u32,
+    // The peak the output targets, from the separate target_luminance event
+    // that parametric descriptions must send. The maximum above is the
+    // encoding's range, which for a PQ description is 10,000 nits.
+    target_maximum_nits: Option<u32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -169,6 +173,7 @@ struct OutputState {
     // Description information arrives across several events and becomes
     // authoritative only when the compositor sends Done.
     pending_luminances: Option<WaylandLuminances>,
+    pending_target_maximum_nits: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -181,10 +186,13 @@ struct DescriptionKey {
 }
 
 fn target_from_luminances(luminances: Option<WaylandLuminances>) -> HdrTarget {
-    luminances.map_or_else(
-        || Err(HdrUnavailableReason::MissingDisplayInformation),
-        |luminances| wayland_target(luminances.reference_white_nits, luminances.maximum_nits),
-    )
+    let Some(luminances) = luminances else {
+        return Err(HdrUnavailableReason::MissingDisplayInformation);
+    };
+    let maximum_nits = luminances
+        .target_maximum_nits
+        .unwrap_or(luminances.maximum_nits);
+    wayland_target(luminances.reference_white_nits, maximum_nits)
 }
 
 struct State {
@@ -219,6 +227,7 @@ impl State {
         };
         output.generation = output.generation.wrapping_add(1);
         output.pending_luminances = None;
+        output.pending_target_maximum_nits = None;
         let key = DescriptionKey {
             output: global_name,
             generation: output.generation,
@@ -314,6 +323,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                         luminances: None,
                         generation: 0,
                         pending_luminances: None,
+                        pending_target_maximum_nits: None,
                     },
                 );
                 state.add_color_output(name, queue);
@@ -385,8 +395,9 @@ impl Dispatch<wp_image_description_v1::WpImageDescriptionV1, DescriptionKey> for
         match event {
             wp_image_description_v1::Event::Ready { .. }
             | wp_image_description_v1::Event::Ready2 { .. } => {
-                if let Some(output) = state.current_output_mut(*key) {
-                    output.pending_luminances = None;
+                // refresh_description already cleared the pending values
+                // for this generation.
+                if state.current_output_mut(*key).is_some() {
                     description.get_information(queue, *key);
                     // Requests are ordered, and the new information object
                     // remains valid after the description is destroyed.
@@ -422,14 +433,28 @@ impl Dispatch<wp_image_description_info_v1::WpImageDescriptionInfoV1, Descriptio
                         minimum_nits_times_10000: min_lum,
                         maximum_nits: max_lum,
                         reference_white_nits: reference_lum,
+                        target_maximum_nits: None,
                     });
+                }
+            }
+            wp_image_description_info_v1::Event::TargetLuminance { max_lum, .. } => {
+                if let Some(output) = state.current_output_mut(*key) {
+                    output.pending_target_maximum_nits = Some(max_lum);
                 }
             }
             wp_image_description_info_v1::Event::Done => {
                 if let Some(output) = state.current_output_mut(*key) {
                     // Do not expose a partial information sequence. Done is the
                     // protocol boundary at which all description events apply.
-                    let luminances = output.pending_luminances.take();
+                    let target_maximum_nits = output.pending_target_maximum_nits.take();
+                    let luminances =
+                        output
+                            .pending_luminances
+                            .take()
+                            .map(|luminances| WaylandLuminances {
+                                target_maximum_nits,
+                                ..luminances
+                            });
                     state.commit_luminances(*key, luminances);
                 }
             }
@@ -447,6 +472,7 @@ mod tests {
             minimum_nits_times_10000: 1,
             maximum_nits,
             reference_white_nits,
+            target_maximum_nits: None,
         }
     }
 
@@ -463,7 +489,7 @@ mod tests {
             )]
             .into(),
         };
-        assert_eq!(single.target(Some("unmatched")), Ok(600.0));
+        assert_eq!(single.target(Some("unmatched")), wayland_target(200, 600));
 
         let multiple = Snapshot {
             color_management_present: true,
@@ -485,7 +511,10 @@ mod tests {
             ]
             .into(),
         };
-        assert_eq!(multiple.target(Some("HDMI-A-1")), Ok(1_000.0));
+        assert_eq!(
+            multiple.target(Some("HDMI-A-1")),
+            wayland_target(200, 1_000)
+        );
         assert_eq!(
             multiple.target(Some("unmatched")).unwrap_err(),
             HdrUnavailableReason::OutputUnmatched
@@ -516,7 +545,16 @@ mod tests {
         );
         assert_eq!(
             target_from_luminances(Some(luminances(200, 600))),
-            Ok(600.0)
+            wayland_target(200, 600)
+        );
+        // A PQ description's own maximum is PQ's 10,000-nit range. The target
+        // maximum is the display's peak.
+        assert_eq!(
+            target_from_luminances(Some(WaylandLuminances {
+                target_maximum_nits: Some(600),
+                ..luminances(200, 10_000)
+            })),
+            wayland_target(200, 600)
         );
     }
 }

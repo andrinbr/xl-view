@@ -6,7 +6,7 @@ Run these commands from the repository root.
 
 ```console
 cargo install --locked cargo-deny
-cargo install --locked cargo-about@0.9.2 --features="cli"
+cargo install --locked cargo-about@0.9.3 --features="cli"
 ```
 
 Use the cargo-about version pinned in `.github/workflows/ci.yml`. Other
@@ -41,5 +41,6 @@ Review and commit the updated `docs/legal/THIRD-PARTY-LICENSES.html`. Run this
 command after changing `Cargo.toml` or `Cargo.lock`. The CI checks that the
 committed file is current.
 
-Cargo tools only inspect Rust packages. Notices for bundled fonts, icons, and
-other assets must be maintained separately.
+Cargo tools only inspect Rust packages. The notices for bundled fonts, icons,
+and other assets are written directly into `about.hbs`. Update them there when
+an asset changes, then regenerate the notices.

@@ -11,14 +11,18 @@ use jxl::api::{
     JxlParallelRunner, JxlParallelRunnerFun, JxlPixelFormat, JxlPrimaries, JxlTransferFunction,
     JxlWhitePoint, Orientation, RenderingIntent,
 };
-use moxcms::{ColorProfile, DataColorSpace, Layout, TransformF32Executor, TransformOptions};
+use moxcms::{
+    ColorProfile, DataColorSpace, Layout, ProfileText, TransformF32Executor, TransformOptions,
+};
 use rayon::prelude::*;
 
 use crate::color::{
     BT2020_LUMA_F32, HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, SourceDynamicRange,
     SourceIntensityTarget, hlg_inverse_oetf, hlg_system_gamma, pq_eotf,
 };
-use crate::metadata::{ExifMetadata, MAX_METADATA_BYTES, XmpMetadata, parse_exif, parse_xmp};
+use crate::metadata::{
+    ExifMetadata, MAX_METADATA_BYTES, XmpMetadata, normalize_text, parse_exif, parse_xmp,
+};
 use crate::units::{mib_to_bytes, mib_to_usize_bytes, u64_from_usize, usize_from_u32};
 
 use super::gain_map::{self, BaseImage, CaptureInput, GainMap};
@@ -47,8 +51,8 @@ const WORKER_SCRATCH_BYTES: usize = CHUNK_PIXELS * CONVERSION_FLOATS_PER_PIXEL *
     + MAX_COARSE_DIMENSION as usize * size_of::<[f64; 4]>();
 const MAX_WORKERS: usize = MAX_SCRATCH_BYTES / WORKER_SCRATCH_BYTES;
 
-/// Decodes a filesystem source within the supplied limits. A gain map
-/// reconstructs the HDR rendition.
+/// Decodes a filesystem source within the supplied limits. Gain map files
+/// decode as their HDR rendition.
 ///
 /// # Errors
 /// Returns a typed error for I/O, malformed input, unsupported content, or a
@@ -117,8 +121,8 @@ impl JxlBitstreamInput for FileInput {
     }
 }
 
-/// Decodes an in-memory JPEG XL source within the supplied limits. A gain map
-/// reconstructs the HDR rendition.
+/// Decodes an in-memory JPEG XL source within the supplied limits. Gain map
+/// files decode as their HDR rendition.
 ///
 /// # Errors
 /// Returns a typed error for malformed input, unsupported content, or a
@@ -661,7 +665,7 @@ impl ColorConversion {
         } else {
             output.copy_from_slice(input);
         }
-        for rgb in output.chunks_exact_mut(3) {
+        for rgb in output.as_chunks_mut::<3>().0 {
             self.normalize(rgb);
         }
         Ok(())
@@ -909,7 +913,7 @@ struct CalibratedImage {
 }
 
 // Linear calibration needs the decoded samples, and the measured peak exists
-// only after conversion. A gain map reconstructs the HDR image on the way.
+// only after conversion. A gain map reconstructs the other rendition on the way.
 fn calibrate_and_convert(
     pixels: Vec<CanonicalPixel>,
     width: u32,
@@ -927,21 +931,35 @@ fn calibrate_and_convert(
         None
     };
     let (store, stats) = convert_pixels(pixels, width, height, opaque, &conversion, gain_map)?;
+    // An SDR image is presented at reference white and makes no HDR claim,
+    // also when a gain map reconstructs it from an HDR base. Lossy overshoot
+    // above white then clips as in any SDR image, and tone mapping leaves the
+    // authored SDR image alone.
+    let shows_sdr = gain_map.map_or(
+        source.dynamic_range == SourceDynamicRange::Sdr,
+        |gain_map| gain_map.reconstructs_sdr,
+    );
     // The PQ and HLG target only bounds the content. Their pixels may stay far
     // below it or exceed it. HLG decoding still uses the target for its OOTF.
-    let source_peak = match source.dynamic_range {
-        SourceDynamicRange::Sdr if gain_map.is_none() => SourceIntensityTarget::REFERENCE_WHITE,
-        SourceDynamicRange::Sdr
-        | SourceDynamicRange::Linear
-        | SourceDynamicRange::Pq
-        | SourceDynamicRange::Hlg => measured_source_peak(stats.presentation_peak()),
+    let (source_peak, hdr_source) = if shows_sdr {
+        (SourceIntensityTarget::REFERENCE_WHITE, false)
+    } else {
+        let peak = measured_source_peak(stats.presentation_peak());
+        // A reconstructed image's own peak decides its HDR claim, whatever
+        // the base image's transfer.
+        let hdr_source = if gain_map.is_some() {
+            peak.nits() > f64::from(HDR_REFERENCE_WHITE_NITS)
+        } else {
+            source.hdr_source(peak)
+        };
+        (peak, hdr_source)
     };
     Ok(CalibratedImage {
         store,
         source_peak,
         histogram: stats.histogram,
         linear_unit,
-        hdr_source: source.hdr_source(source_peak),
+        hdr_source,
     })
 }
 
@@ -1090,7 +1108,7 @@ fn convert_band(
         if let Some((gain_map, first_pixel)) = gain_map {
             gain_map.apply(output, first_pixel + chunk_index * CHUNK_PIXELS);
         }
-        for (index, (pixel, rgb)) in chunk.iter_mut().zip(output.chunks_exact(3)).enumerate() {
+        for (index, (pixel, rgb)) in chunk.iter_mut().zip(output.as_chunks::<3>().0).enumerate() {
             let alpha = if opaque {
                 1.0
             } else {
@@ -1318,6 +1336,10 @@ fn source_metadata(info: &JxlBasicInfo, profile: &JxlColorProfile) -> ImageMetad
                 "RGB"
             }
             .to_owned(),
+            // An unreadable profile fails the decode in `dynamic_range`.
+            description: ColorProfile::new_from_slice(bytes)
+                .ok()
+                .and_then(|icc| icc.description.as_ref().and_then(icc_description)),
             profile_bytes: bytes.len(),
         },
         JxlColorProfile::Simple(encoding) => {
@@ -1365,6 +1387,27 @@ fn source_metadata(info: &JxlBasicInfo, profile: &JxlColorProfile) -> ImageMetad
         },
         exif: None,
         xmp: None,
+    }
+}
+
+/// The name in an ICC profile's description tag. A v2 `desc` tag's Unicode
+/// name is preferred because its ASCII name cannot hold every character. A
+/// localized `mluc` tag gives its first English name, as multi-language
+/// profiles may sort English after other languages.
+fn icc_description(text: &ProfileText) -> Option<String> {
+    match text {
+        ProfileText::PlainString(text) => normalize_text(text),
+        ProfileText::Description(text) => {
+            normalize_text(&text.unicode_string).or_else(|| normalize_text(&text.ascii_string))
+        }
+        ProfileText::Localizable(records) => {
+            let english = records
+                .iter()
+                .filter(|record| record.language.eq_ignore_ascii_case("en"));
+            english
+                .chain(records)
+                .find_map(|record| normalize_text(&record.value))
+        }
     }
 }
 

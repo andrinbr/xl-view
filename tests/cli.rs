@@ -19,7 +19,7 @@ fn version_is_available_without_a_display() {
         String::from_utf8(output.stdout).unwrap().trim(),
         format!("xl-view {}", env!("CARGO_PKG_VERSION"))
     );
-    assert!(output.stderr.is_empty());
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "");
 }
 
 #[test]
@@ -28,7 +28,7 @@ fn unsupported_session_has_an_actionable_error() {
     let output = command_without_display().output().unwrap();
 
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("requires a native Wayland session"));
     assert!(stderr.contains("WAYLAND_DISPLAY"));
@@ -49,7 +49,7 @@ fn fatal_error_remains_visible_when_logging_is_disabled() {
         .unwrap();
 
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.starts_with("xl-view: "));
     assert_eq!(
@@ -67,7 +67,7 @@ fn invalid_log_filter_is_reported_before_falling_back() {
         .unwrap();
 
     assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
     let stderr = String::from_utf8(output.stderr).unwrap();
     assert!(stderr.contains("invalid RUST_LOG. Using the default filter"));
     assert!(stderr.contains("rust_log=[invalid"));

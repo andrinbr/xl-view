@@ -46,10 +46,10 @@ fn event_loop_uses_earliest_pending_deadline() {
     let now = Instant::now();
     let prefetch = now + Duration::from_millis(250);
     let cursor = now + FULLSCREEN_CURSOR_HIDE_DELAY;
-    let metadata = now + DISPLAY_METADATA_REFRESH_DELAY;
+    let ui = now + Duration::from_millis(8);
     assert_eq!(
-        next_wake_deadline(Some(prefetch), Some(cursor), Some(metadata)),
-        Some(metadata)
+        next_wake_deadline(Some(prefetch), Some(cursor), Some(ui)),
+        Some(ui)
     );
     assert_eq!(
         next_wake_deadline(Some(prefetch), Some(cursor), None),

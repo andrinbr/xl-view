@@ -3,11 +3,12 @@
 //! [`CaptureInput`] copies the box out of the bytes the main decoder reads,
 //! within a byte budget, because `jxl` buffers the boxes it extracts itself
 //! without a limit. [`prepare`] validates the capture and decodes the gain map
-//! image. [`GainMap::apply`] then turns the SDR base image's linear pixels into
-//! the HDR alternate image.
+//! image. [`GainMap::apply`] then turns the base image's linear pixels into
+//! the alternate image.
 //!
-//! Only the forward direction is supported: an SDR base image with a
-//! higher-headroom alternate image. An unsupported or broken gain map leaves
+//! Both directions are supported: an SDR base image with a higher-headroom
+//! HDR alternate image, and a PQ, HLG or linear HDR base image with a
+//! lower-headroom alternate image. An unsupported or broken gain map leaves
 //! the base image untouched and reports a [`GainMapSkipReason`].
 
 use std::cmp::Ordering;
@@ -324,7 +325,8 @@ pub(super) fn base_encoding(
     }
 }
 
-/// Validates a captured gain map and, for the HDR rendition, decodes it.
+/// Validates a captured gain map, and decodes it when `rendition` asks for
+/// the image it reconstructs.
 ///
 /// `budget` bounds the box payload, its decompressed form and the decoded
 /// samples together. `rendition` is read once, after every check that does
@@ -342,24 +344,21 @@ pub(super) fn prepare(
         Capture::Payload(payload) => payload,
     };
     match reconstruction(payload, base, budget, limits, rendition) {
-        Ok(Some(gain_map)) => {
-            let status = GainMapStatus::Applied {
-                headroom_stops: gain_map.headroom_stops,
-            };
-            (Some(gain_map), Some(status))
-        }
-        Ok(None) => (None, Some(GainMapStatus::Available)),
+        Ok((gain_map, status)) => (gain_map, Some(status)),
         Err(reason) => (None, Some(GainMapStatus::NotApplied(reason))),
     }
 }
 
+/// The decoded gain map, when `rendition` asks for the image it
+/// reconstructs, and what the decode does with it.
+#[expect(clippy::cast_possible_truncation)] // The headroom is only reported.
 fn reconstruction(
     payload: Payload,
     base: &BaseImage,
     budget: usize,
     limits: DecodeLimits,
     rendition: &dyn Fn() -> Rendition,
-) -> Result<Option<GainMap>, Reason> {
+) -> Result<(Option<GainMap>, GainMapStatus), Reason> {
     if base.animated {
         return Err(Reason::Unsupported);
     }
@@ -373,20 +372,7 @@ fn reconstruction(
     };
     let bundle = Bundle::parse(&bundle)?;
     let metadata = Metadata::parse(bundle.metadata)?;
-    // Unsigned ratios are never NaN or -0.0, so the total order is exact.
-    match metadata
-        .alternate_headroom
-        .total_cmp(&metadata.base_headroom)
-    {
-        Ordering::Greater => {}
-        Ordering::Equal => return Err(Reason::NoHeadroom),
-        Ordering::Less => return Err(Reason::HdrBase),
-    }
-    match base.dynamic_range {
-        SourceDynamicRange::Sdr => {}
-        SourceDynamicRange::Pq | SourceDynamicRange::Hlg => return Err(Reason::HdrBase),
-        SourceDynamicRange::Linear => return Err(Reason::Unsupported),
-    }
+    let base_rendition = metadata.base_rendition(base.dynamic_range)?;
     // Nothing defines how a rotated base image aligns with its gain map.
     if !base.identity_orientation {
         return Err(Reason::Unsupported);
@@ -406,11 +392,19 @@ fn reconstruction(
     {
         return Err(Reason::TooLarge);
     }
-    if rendition() == Rendition::Sdr {
-        return Ok(None);
+    if rendition() == base_rendition {
+        let status = GainMapStatus::Available {
+            base: base_rendition,
+        };
+        return Ok((None, status));
     }
     let samples = decoder.decode()?;
-    Ok(Some(GainMap::new(samples, &metadata, space, base)))
+    let gain_map = GainMap::new(samples, &metadata, space, base, base_rendition);
+    let status = GainMapStatus::Applied {
+        base: base_rendition,
+        headroom_stops: metadata.alternate_headroom as f32,
+    };
+    Ok((Some(gain_map), status))
 }
 
 /// Decompresses the Brotli stream of a `brob` box, failing once the output
@@ -578,6 +572,26 @@ impl Metadata {
             channels,
         })
     }
+
+    /// The rendition of the base image. The image with more headroom is the
+    /// HDR one, and the base image's transfer must agree with that. Linear
+    /// can encode SDR images too, but linear base images are supported only
+    /// as the HDR image.
+    fn base_rendition(&self, base_range: SourceDynamicRange) -> Result<Rendition, Reason> {
+        // Unsigned ratios are never NaN or -0.0, so the total order is exact.
+        match (
+            base_range,
+            self.alternate_headroom.total_cmp(&self.base_headroom),
+        ) {
+            (_, Ordering::Equal) => Err(Reason::NoHeadroom),
+            (SourceDynamicRange::Sdr, Ordering::Greater) => Ok(Rendition::Sdr),
+            (
+                SourceDynamicRange::Pq | SourceDynamicRange::Hlg | SourceDynamicRange::Linear,
+                Ordering::Less,
+            ) => Ok(Rendition::Hdr),
+            _ => Err(Reason::Unsupported),
+        }
+    }
 }
 
 impl Channel {
@@ -593,11 +607,10 @@ impl Channel {
             base_offset: reader.ratio(true)? as f32,
             alternate_offset: reader.ratio(true)? as f32,
         };
-        // Both multipliers must be usable f32 values, so no gain is zero or infinite.
-        let usable = |gain: f32| {
-            let multiplier = gain.exp2();
-            multiplier.is_finite() && multiplier > 0.0
-        };
+        // An HDR base image divides by the gains, so 2^gain and 2^-gain must
+        // both be finite and above zero in f32. That holds exactly when
+        // 2^|gain| is finite, below 128 stops.
+        let usable = |gain: f32| gain.abs().exp2().is_finite();
         if gamma <= 0.0
             || gain_min > gain_max
             || !usable(channel.gain_min)
@@ -608,16 +621,17 @@ impl Channel {
         Ok(channel)
     }
 
-    /// The linear gain for a normalized gain map sample.
+    /// The linear gain for a normalized gain map sample, raised to `weight`,
+    /// which is 1 or -1.
     ///
     /// The clamps keep every step inside the range validated while parsing,
     /// so the result is positive and finite: filtering can round a sample
     /// past 1, and the sum can round past the largest gain.
-    fn multiplier(&self, sample: f32) -> f32 {
+    fn multiplier(&self, sample: f32, weight: f32) -> f32 {
         let shaped = sample.clamp(0.0, 1.0).powf(self.exponent);
-        (self.gain_min + shaped * (self.gain_max - self.gain_min))
-            .clamp(self.gain_min, self.gain_max)
-            .exp2()
+        let log_gain = (self.gain_min + shaped * (self.gain_max - self.gain_min))
+            .clamp(self.gain_min, self.gain_max);
+        (log_gain * weight).exp2()
     }
 }
 
@@ -927,16 +941,22 @@ pub(super) struct GainMap {
     base_width: usize,
     /// `None` when the gain map has the base image's dimensions.
     resampling: Option<(Axis, Axis)>,
-    headroom_stops: f32,
+    /// Gains store log2(HDR / SDR) whichever image is the base. So they
+    /// multiply an SDR base image with weight 1 and divide an HDR base image
+    /// with weight -1.
+    weight: f32,
+    /// Whether the alternate image is SDR, without headroom above reference
+    /// white. Only an HDR base image can have such an alternate image.
+    pub(super) reconstructs_sdr: bool,
 }
 
 impl GainMap {
-    #[expect(clippy::cast_possible_truncation)] // The headroom is only reported.
     fn new(
         samples: Samples,
         metadata: &Metadata,
         space: Option<GainSpace>,
         base: &BaseImage,
+        base_rendition: Rendition,
     ) -> Self {
         let base_width = usize_from_u32(base.width);
         let base_height = usize_from_u32(base.height);
@@ -953,7 +973,11 @@ impl GainMap {
             space,
             base_width,
             resampling,
-            headroom_stops: metadata.alternate_headroom as f32,
+            weight: match base_rendition {
+                Rendition::Sdr => 1.0,
+                Rendition::Hdr => -1.0,
+            },
+            reconstructs_sdr: metadata.alternate_headroom == 0.0,
         }
     }
 
@@ -963,7 +987,7 @@ impl GainMap {
     /// units, in row-major order from pixel `first_pixel` of the base image.
     /// Finite input always gives finite output within the canonical range.
     pub(super) fn apply(&self, rgb: &mut [f32], first_pixel: usize) {
-        for (offset, pixel) in rgb.chunks_exact_mut(3).enumerate() {
+        for (offset, pixel) in rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let index = first_pixel + offset;
             let gains = self.gains(index % self.base_width, index / self.base_width);
             let mut value = [pixel[0], pixel[1], pixel[2]]
@@ -1013,7 +1037,7 @@ impl GainMap {
 
     /// The gain for a sample code, which is fractional between gain map pixels.
     fn gain(&self, channel: usize, code: f32) -> f32 {
-        self.channels[channel].multiplier(code / MAX_CODE)
+        self.channels[channel].multiplier(code / MAX_CODE, self.weight)
     }
 }
 

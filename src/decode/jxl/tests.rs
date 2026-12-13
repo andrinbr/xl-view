@@ -272,6 +272,44 @@ fn rendering_intent_and_unsupported_profiles_are_explicit() {
 }
 
 #[test]
+fn icc_descriptions_skip_byte_order_marks_and_prefer_english() {
+    let desc = |unicode: &str, ascii: &str| {
+        ProfileText::Description(moxcms::DescriptionString {
+            ascii_string: ascii.to_owned(),
+            unicode_language_code: 0,
+            unicode_string: unicode.to_owned(),
+            script_code_code: -1,
+            mac_string: String::new(),
+        })
+    };
+    let record = |language: &str, value: &str| {
+        moxcms::LocalizableString::new(language.to_owned(), "US".to_owned(), value.to_owned())
+    };
+    for (text, expected) in [
+        // A byte order mark as in the Kodak ProPhoto RGB profile.
+        (
+            desc("\u{feff}ProPhoto RGB", "ProPhoto ASCII"),
+            "ProPhoto RGB",
+        ),
+        (desc("", "Display ASCII"), "Display ASCII"),
+        (
+            ProfileText::Localizable(vec![
+                record("ar", "\u{feff}"),
+                record("de", "Anzeige"),
+                record("EN", "Display P3\0"),
+            ]),
+            "Display P3",
+        ),
+        (
+            ProfileText::Localizable(vec![record("en", "\0"), record("de", "Anzeige")]),
+            "Anzeige",
+        ),
+    ] {
+        assert_eq!(icc_description(&text).as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn gray_matrix_transform_preserves_supported_extended_values() {
     let profile = JxlColorProfile::Simple(JxlColorEncoding::GrayscaleColorSpace {
         white_point: JxlWhitePoint::D65,

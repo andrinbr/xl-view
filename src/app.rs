@@ -11,12 +11,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
+use winit::cursor::CursorIcon;
 use winit::data_transfer::{DataTransferId, TypeHint, TypedData};
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
     ButtonSource, ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
-use winit::event_loop::run_on_demand::EventLoopExtRunOnDemand;
 use winit::event_loop::{
     ActiveEventLoop, AsyncRequestSerial, ControlFlow, DndAction, EventLoop, EventLoopProxy,
 };
@@ -33,12 +33,14 @@ use winit::window::{Window, WindowAttributes, WindowId};
 use crate::APPLICATION_ID;
 use crate::APPLICATION_NAME;
 use crate::app_icon;
-use crate::cli::Cli;
 #[cfg(target_os = "linux")]
 use crate::cli::OutputMode;
+use crate::cli::{Cli, ToolbarMode};
 use crate::diagnostics;
 use crate::error::{AppError, RuntimeError};
 use crate::gpu;
+use crate::ui::view::{Action, ImageView, OutputStatusLine, Screen};
+use crate::ui::{Notice, UiRuntime};
 use xl_view::color::HDR_REFERENCE_WHITE_NITS;
 use xl_view::decode::{DecodeCompletion, DecodeCoordinator, DecodeLimits, ImageKey};
 use xl_view::memory::total_system_memory_bytes;
@@ -46,15 +48,15 @@ use xl_view::units::{BYTES_PER_MIB, mib_to_bytes, milliseconds};
 
 mod decoded_cache;
 mod files;
+mod info;
 mod input;
-mod overlay;
 mod session;
 
 use self::decoded_cache::automatic_decoded_cache_bytes;
 use self::files::{
-    FilePickerResult, FolderDirection, FolderReadError, NeighborPaths, absolute_path,
-    adjacent_image_path, dropped_file_paths, first_image_path, neighboring_image_paths,
-    select_image_file,
+    FilePickerResult, FolderDirection, FolderPosition, FolderReadError, NeighborPaths,
+    absolute_path, adjacent_image_path, dropped_file_paths, first_image_path, folder_position,
+    neighboring_image_paths, open_failure, select_image_file,
 };
 use self::input::{
     FullscreenState, KeyboardAction, PrimaryClickTracker, image_cursor, keyboard_action,
@@ -64,7 +66,7 @@ use self::session::{
 };
 
 const FULLSCREEN_CURSOR_HIDE_DELAY: Duration = Duration::from_secs(2);
-const DISPLAY_METADATA_REFRESH_DELAY: Duration = Duration::from_millis(150);
+const HDR_SHOWN_IN_SDR: &str = "HDR image shown in standard range";
 #[cfg(target_os = "linux")]
 const WAYLAND_MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const INITIAL_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1024.0, 682.0);
@@ -88,6 +90,8 @@ enum StartupDiagnosticsState {
 }
 
 struct Application {
+    /// The cursor last set on the window.
+    applied_cursor: Option<CursorIcon>,
     cursor_hide_deadline: Option<Instant>,
     cursor_position: Option<PhysicalPosition<f64>>,
     cursor_visibility: CursorVisibility,
@@ -97,19 +101,28 @@ struct Application {
     event_receiver: Receiver<UserEvent>,
     event_sender: UserEventSender,
     file_picker_state: FilePickerState,
+    /// The shown image's place in its folder, for the toolbar.
+    folder_position: Option<FolderPosition>,
+    /// The place of the image that folder navigation opens. It becomes
+    /// `folder_position` when that image is shown, without another lookup.
+    navigation_position: Option<FolderPosition>,
     fullscreen: FullscreenState,
     gpu: Option<gpu::GpuState>,
     gpu_options: gpu::GpuOptions,
+    info_visible: bool,
     is_dragging: bool,
     last_drag_position: Option<PhysicalPosition<f64>>,
-    metadata_refresh_deadline: Option<Instant>,
-    metadata_visible: bool,
     modifiers: ModifiersState,
     pending_drop: Option<PendingDrop>,
     pinch_fit_block: Option<PinchDirection>,
     primary_click: PrimaryClickTracker,
     session: ImageSession,
     title_hdr_surface: Option<bool>,
+    toolbar: ToolbarMode,
+    /// Exists together with the window.
+    ui: Option<UiRuntime>,
+    /// egui's cursor while the pointer is over the UI.
+    ui_cursor: Option<CursorIcon>,
     window: Option<Arc<dyn Window>>,
 }
 
@@ -140,6 +153,8 @@ enum PendingDropData {
     Awaiting,
     Path(PathBuf),
     Unsupported,
+    /// The dropped paths could not be read, so it is unknown what they are.
+    Unreadable,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -152,12 +167,6 @@ enum FilePickerState {
 enum CursorVisibility {
     Hidden,
     Visible,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum OverlayEffect {
-    None,
-    Refresh,
 }
 
 impl PendingDrop {
@@ -197,7 +206,7 @@ impl Application {
                     %error,
                     "failed to install the decoded image on the GPU"
                 );
-                self.session.reject_install(&install, &error);
+                self.session.reject_install(&install);
                 self.update_window_title();
                 return;
             }
@@ -209,7 +218,8 @@ impl Application {
         let retain_decoded_image = self.gpu.is_none();
         self.session.commit_install(install, retain_decoded_image);
         self.update_window_title();
-        self.refresh_metadata_overlay();
+        self.start_folder_position_lookup();
+        self.request_ui_pass();
         self.update_cursor();
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
@@ -217,9 +227,9 @@ impl Application {
         self.sync_image_rendition();
     }
 
-    /// Gain map images follow the output surface: their SDR base image
-    /// unless it is HDR. When the surface changes, the session decodes the
-    /// shown image again and swaps it in.
+    /// Gain map images follow the output surface: their SDR image unless it
+    /// is HDR. When the surface changes, the session decodes the shown image
+    /// again and swaps it in.
     fn sync_image_rendition(&mut self) {
         let Some(gpu) = self.gpu.as_ref() else {
             return;
@@ -248,6 +258,68 @@ impl Application {
         if let Err(error) = spawn {
             self.session.neighbor_lookup_start_failed(&request, &error);
         }
+    }
+
+    /// Finds the shown image's place in its folder for the toolbar. Showing
+    /// another rendition of the same file keeps the one already found.
+    fn start_folder_position_lookup(&mut self) {
+        let Some(path) = self.session.current_path().map(Path::to_path_buf) else {
+            return;
+        };
+        if self
+            .folder_position
+            .as_ref()
+            .is_some_and(|position| position.path == path)
+        {
+            return;
+        }
+        // Taken by any shown image, so a place found for an image that was
+        // never shown cannot be used much later.
+        if let Some(position) = self
+            .navigation_position
+            .take()
+            .filter(|position| position.path == path)
+        {
+            self.folder_position = Some(position);
+            return;
+        }
+        let event_sender = self.event_sender.clone();
+        let spawn = std::thread::Builder::new()
+            .name("xl-view-folder-position".to_owned())
+            .spawn(move || {
+                let result = folder_position(&path);
+                event_sender.send(UserEvent::FolderPositionComplete { path, result });
+            });
+        if let Err(error) = spawn {
+            tracing::debug!(%error, "failed to start the folder position lookup");
+        }
+    }
+
+    fn handle_folder_position(
+        &mut self,
+        path: PathBuf,
+        result: Result<Option<(usize, usize)>, FolderReadError>,
+    ) {
+        if self.session.current_path() != Some(path.as_path()) {
+            return;
+        }
+        self.folder_position = match result {
+            Ok(position) => position.map(|(index, count)| FolderPosition { path, index, count }),
+            Err(error) => {
+                tracing::debug!(%error, "failed to find the image's folder position");
+                None
+            }
+        };
+        self.request_ui_pass();
+    }
+
+    /// The shown image's place in its folder, once it is known.
+    fn current_folder_position(&self) -> Option<(usize, usize)> {
+        let current = self.session.current_path()?;
+        self.folder_position
+            .as_ref()
+            .filter(|position| position.path == current)
+            .map(|position| (position.index, position.count))
     }
 
     fn navigate_folder(&mut self, direction: FolderDirection) {
@@ -300,10 +372,10 @@ impl Application {
             Ok(_) => self.file_picker_state = FilePickerState::Open,
             Err(error) => {
                 tracing::warn!(%error, "failed to start the file picker");
-                self.session.set_status_message(format!(
-                    "Failed to open the file picker: {error}. Drop an image or open one from the command line"
+                // The error is about the thread, so only the log shows it.
+                self.session.notify(Notice::error(
+                    "Failed to open the file picker. Drop an image or open one from the command line",
                 ));
-                self.update_window_title();
             }
         }
     }
@@ -315,18 +387,25 @@ impl Application {
             FilePickerResult::Canceled => {}
             FilePickerResult::Unsupported(path) => {
                 tracing::warn!(path = %path.display(), "selected file is not a supported image");
-                self.session.set_status_message(
-                    "Failed to open the selected file: the selected file is not a supported image. Choose an image",
-                );
-                self.update_window_title();
+                self.session
+                    .notify(Notice::error(open_failure(&path, "not a JPEG XL file")));
             }
         }
     }
 
-    fn update_cursor(&self) {
+    /// Over the UI, egui picks the cursor, such as a hand over a button. A
+    /// drag of the image keeps the grabbing hand, even over the UI.
+    fn update_cursor(&mut self) {
+        let cursor = match self.ui_cursor {
+            Some(cursor) if !self.is_dragging => cursor,
+            _ => image_cursor(self.session.has_loaded_image(), self.is_dragging),
+        };
+        if self.applied_cursor == Some(cursor) {
+            return;
+        }
         if let Some(window) = self.window.as_ref() {
-            window
-                .set_cursor(image_cursor(self.session.has_loaded_image(), self.is_dragging).into());
+            window.set_cursor(cursor.into());
+            self.applied_cursor = Some(cursor);
         }
     }
 
@@ -362,7 +441,11 @@ impl Application {
             .is_some_and(|deadline| now >= deadline)
         {
             self.cursor_hide_deadline = None;
-            self.set_cursor_visibility(false);
+            // Like the toolbar, the cursor stays while it rests on the UI.
+            // This is judged now, after the UI has seen the latest input.
+            if !self.ui.as_ref().is_some_and(UiRuntime::has_pointer) {
+                self.set_cursor_visibility(false);
+            }
         }
     }
 
@@ -398,7 +481,7 @@ impl Application {
         } else if let Some(image) = self.session.loaded_image() {
             if image.hdr_source && self.gpu.as_ref().is_some_and(|gpu| !gpu.is_hdr_surface()) {
                 format!(
-                    "{APPLICATION_NAME} - {} - {}x{} - HDR image shown in standard range",
+                    "{APPLICATION_NAME} - {} - {}x{} - {HDR_SHOWN_IN_SDR}",
                     image.file_name, image.dimensions.0, image.dimensions.1
                 )
             } else {
@@ -418,57 +501,129 @@ impl Application {
     fn sync_to_surface(&mut self) {
         if self.gpu.as_ref().map(gpu::GpuState::is_hdr_surface) != self.title_hdr_surface {
             self.update_window_title();
+            self.request_ui_pass();
         }
         self.sync_image_rendition();
     }
 
-    fn metadata_sections(&self) -> Vec<gpu::OverlaySection> {
-        let Some(image) = self.session.loaded_image() else {
-            return Vec::new();
-        };
-        let display_rows = self.gpu.as_ref().map_or_else(
-            || vec![("Output surface".to_owned(), "pending".to_owned())],
-            gpu::GpuState::ui_summary_rows,
-        );
-        image.overlay_sections(display_rows)
+    fn request_ui_pass(&mut self) {
+        if let Some(ui) = self.ui.as_mut() {
+            ui.request_pass();
+        }
     }
 
-    fn refresh_metadata_overlay(&mut self) {
-        self.metadata_refresh_deadline = None;
-        if !self.session.has_loaded_image() && !self.gpu_options.diagnostics {
-            if let Some(gpu) = self.gpu.as_mut()
-                && let Err(error) = gpu.set_empty_state()
-            {
-                tracing::warn!(%error, "failed to render the welcome screen");
-                self.session
-                    .set_status_message(format!("Failed to show the welcome screen: {error}"));
-                self.update_window_title();
+    /// A display change can change the sidebar's status line.
+    fn note_display_refresh(&mut self, refresh: gpu::DisplayRefresh) {
+        if refresh.target_changed || refresh.render_changed {
+            self.request_ui_pass();
+        }
+    }
+
+    /// The sidebar floats over the image. The image keeps its fit.
+    fn toggle_info(&mut self) {
+        self.info_visible = !self.info_visible;
+        self.request_ui_pass();
+    }
+
+    /// Runs UI passes that are due: after input, after something the UI
+    /// shows changed, or when an animation asked for one. A pass draws only
+    /// when it looks different, and its actions may ask for one more.
+    /// Returns whether the window needs a redraw to show them.
+    fn run_due_ui_passes(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        // An action such as opening the sidebar asks for one more pass to
+        // show it. Two passes are enough, and a loop can never run forever.
+        for _ in 0..2 {
+            if !self.ui.as_ref().is_some_and(|ui| ui.is_due(now)) {
+                break;
             }
-            return;
+            changed |= self.run_ui_pass();
         }
-        let sections = if self.metadata_visible {
-            self.metadata_sections()
-        } else {
-            Vec::new()
-        };
-        if let Some(gpu) = self.gpu.as_mut()
-            && let Err(error) = gpu.set_metadata_overlay(&sections)
-        {
-            tracing::warn!(%error, "failed to render the metadata overlay");
-            self.session
-                .set_status_message(format!("Failed to update metadata overlay: {error}"));
-            self.update_window_title();
-        }
+        changed
     }
 
-    /// Refreshes the visible metadata once the display stops changing. EDR
-    /// headroom can change at display cadence and a dragged window reports
-    /// every step, so the overlay is not rasterized for each event.
-    fn schedule_metadata_refresh(&mut self, refresh: gpu::DisplayRefresh) {
-        // A new surface format can come without a new display target.
-        if self.metadata_visible && (refresh.target_changed || refresh.render_changed) {
-            self.metadata_refresh_deadline = Some(Instant::now() + DISPLAY_METADATA_REFRESH_DELAY);
+    /// Runs one UI pass, draws it when it changed, and then applies what the
+    /// user did in it. Returns whether the drawn UI changed.
+    fn run_ui_pass(&mut self) -> bool {
+        let (Some(gpu), Some(window)) = (self.gpu.as_ref(), self.window.as_ref()) else {
+            return false;
+        };
+        let size = window.surface_size();
+        let status = gpu.output_status();
+        let (exposure_stops, background) = (gpu.exposure_stops(), gpu.background());
+        let position = self.current_folder_position();
+        // An HDR image on an SDR output is shown in standard range. That is
+        // worth a warning, unlike an SDR image there.
+        let tone_mapped = self
+            .session
+            .loaded_image()
+            .is_some_and(|image| image.hdr_source && !status.hdr);
+        let warnings: Vec<&str> = status
+            .problem
+            .as_deref()
+            .into_iter()
+            .chain(tone_mapped.then_some(HDR_SHOWN_IN_SDR))
+            .collect();
+        let screen = match self.session.loaded_image() {
+            Some(image) => Screen::Image(ImageView {
+                file_name: &image.file_name,
+                position,
+                info_visible: self.info_visible,
+                sections: &image.sections,
+                status: OutputStatusLine {
+                    hdr_output: status.hdr,
+                    detail: &status.detail,
+                    warnings: &warnings,
+                },
+                exposure_stops,
+                background,
+                toolbar: self.toolbar,
+            }),
+            None if self.gpu_options.diagnostics => Screen::Blank,
+            None => Screen::Welcome,
+        };
+        let Some(ui) = self.ui.as_mut() else {
+            return false;
+        };
+        let pass = ui.run(size, &screen);
+        let changed = self
+            .gpu
+            .as_mut()
+            .is_some_and(|gpu| gpu.render_ui(pass.frame, pass.panels, pass.blur_radius));
+        self.ui_cursor = pass.cursor;
+        self.update_cursor();
+        for action in pass.actions {
+            self.handle_ui_action(action);
         }
+        changed
+    }
+
+    fn handle_ui_action(&mut self, action: Action) {
+        match action {
+            Action::Open => self.open_file_picker(),
+            Action::Previous => self.navigate_folder(FolderDirection::Previous),
+            Action::Next => self.navigate_folder(FolderDirection::Next),
+            Action::SetExposure(stops) => {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.set_exposure(stops);
+                }
+            }
+            Action::SetBackground(background) => {
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.set_background(background);
+                }
+            }
+            Action::ToggleInfo => self.toggle_info(),
+            Action::ToggleToolbarPin => {
+                self.toolbar = match self.toolbar {
+                    ToolbarMode::Auto => ToolbarMode::Pinned,
+                    ToolbarMode::Pinned => ToolbarMode::Auto,
+                    // A click on the fading bar keeps it hidden.
+                    ToolbarMode::Hidden => ToolbarMode::Hidden,
+                };
+            }
+        }
+        self.request_ui_pass();
     }
 
     fn begin_file_drop(&mut self, event_loop: &dyn ActiveEventLoop, id: DataTransferId) {
@@ -518,9 +673,13 @@ impl Application {
         match data {
             PendingDropData::Path(path) => self.select_path(path, None),
             PendingDropData::Unsupported => {
+                self.session.notify(Notice::error(
+                    "Failed to open the dropped files: no JPEG XL file",
+                ));
+            }
+            PendingDropData::Unreadable => {
                 self.session
-                    .set_status_message("The dropped data does not contain a supported image");
-                self.update_window_title();
+                    .notify(Notice::error("Failed to read the dropped files"));
             }
             PendingDropData::Awaiting => unreachable!("a ready drop has received its data"),
         }
@@ -548,8 +707,7 @@ impl Application {
                     self.select_path(path, None);
                 } else {
                     self.session
-                        .set_status_message("The opened data does not contain a supported image");
-                    self.update_window_title();
+                        .notify(Notice::error("Failed to open the files: no JPEG XL file"));
                 }
             }
             UserEvent::FolderNavigationComplete {
@@ -557,18 +715,26 @@ impl Application {
                 direction,
                 source_path,
                 result,
-            } => match self.session.handle_navigation_result(
-                generation,
-                direction,
-                &source_path,
-                result,
-            ) {
-                NavigationEffect::Select { path, direction } => {
-                    self.select_path(path, Some(direction));
+            } => {
+                let (result, found) = match result {
+                    Ok(Some(found)) => (Ok(Some(found.path.clone())), Some(found)),
+                    Ok(None) => (Ok(None), None),
+                    Err(error) => (Err(error), None),
+                };
+                match self.session.handle_navigation_result(
+                    generation,
+                    direction,
+                    &source_path,
+                    result,
+                ) {
+                    NavigationEffect::Select { path, direction } => {
+                        self.navigation_position = found;
+                        self.select_path(path, Some(direction));
+                    }
+                    NavigationEffect::StatusChanged => self.update_window_title(),
+                    NavigationEffect::None => {}
                 }
-                NavigationEffect::StatusChanged => self.update_window_title(),
-                NavigationEffect::None => {}
-            },
+            }
             UserEvent::NeighborPathsComplete {
                 generation,
                 anchor_key,
@@ -581,8 +747,6 @@ impl Application {
             }
             UserEvent::DisplayChanged => {
                 self.display_change_pending.store(false, Ordering::Relaxed);
-                // EDR headroom can change at display cadence, so do not
-                // rerasterize the metadata overlay until the changes settle.
                 let Some(refresh) = self.try_refresh_display_state(
                     event_loop,
                     "display parameters changed",
@@ -591,7 +755,10 @@ impl Application {
                 ) else {
                     return;
                 };
-                self.schedule_metadata_refresh(refresh);
+                self.note_display_refresh(refresh);
+            }
+            UserEvent::FolderPositionComplete { path, result } => {
+                self.handle_folder_position(path, result);
             }
             UserEvent::GpuWorkReady => {
                 if let Some(gpu) = self.gpu.as_mut()
@@ -616,117 +783,98 @@ impl Application {
         })
     }
 
-    #[expect(clippy::too_many_lines)] // One exhaustive match intentionally owns every keyboard action.
     fn handle_keyboard_action(&mut self, event_loop: &dyn ActiveEventLoop, action: KeyboardAction) {
-        let overlay_effect = match action {
+        match action {
             KeyboardAction::Quit => {
                 event_loop.exit();
                 return;
             }
-            KeyboardAction::Open => {
-                self.open_file_picker();
-                OverlayEffect::None
+            KeyboardAction::Open => self.open_file_picker(),
+            KeyboardAction::ToggleMetadata => self.toggle_info(),
+            KeyboardAction::CycleToolbar => {
+                let (toolbar, message) = match self.toolbar {
+                    ToolbarMode::Auto => (ToolbarMode::Pinned, "Toolbar pinned"),
+                    ToolbarMode::Pinned => {
+                        (ToolbarMode::Hidden, "Toolbar hidden. Press T to show it")
+                    }
+                    ToolbarMode::Hidden => (ToolbarMode::Auto, "Toolbar hides automatically"),
+                };
+                self.toolbar = toolbar;
+                // A switch to auto shows nothing while the pointer rests.
+                // The toast tells what changed.
+                self.session.notify(Notice::info(message));
             }
-            KeyboardAction::ToggleMetadata => {
-                self.metadata_visible = !self.metadata_visible;
-                OverlayEffect::Refresh
-            }
-            KeyboardAction::ToggleFullscreen => {
-                self.toggle_fullscreen();
-                OverlayEffect::None
-            }
-            KeyboardAction::LeaveFullscreen => {
-                self.set_fullscreen(FullscreenState::Windowed);
-                OverlayEffect::None
-            }
-            KeyboardAction::PreviousImage => {
-                self.navigate_folder(FolderDirection::Previous);
-                OverlayEffect::None
-            }
-            KeyboardAction::NextImage => {
-                self.navigate_folder(FolderDirection::Next);
-                OverlayEffect::None
-            }
+            KeyboardAction::ToggleFullscreen => self.toggle_fullscreen(),
+            KeyboardAction::LeaveFullscreen => self.set_fullscreen(FullscreenState::Windowed),
+            KeyboardAction::PreviousImage => self.navigate_folder(FolderDirection::Previous),
+            KeyboardAction::NextImage => self.navigate_folder(FolderDirection::Next),
             KeyboardAction::Fit => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.fit_view();
                 }
-                OverlayEffect::None
             }
             KeyboardAction::OneToOne => {
                 let scale_factor = self.window.as_ref().map(|window| window.scale_factor());
                 if let (Some(gpu), Some(scale_factor)) = (self.gpu.as_mut(), scale_factor) {
                     gpu.one_to_one(scale_factor);
                 }
-                OverlayEffect::None
             }
             KeyboardAction::ZoomIn => {
                 let zoom_anchor = self.zoom_anchor();
                 if let (Some(gpu), Some(position)) = (self.gpu.as_mut(), zoom_anchor) {
                     gpu.zoom_at(position, KEYBOARD_ZOOM_IN_FACTOR);
                 }
-                OverlayEffect::None
             }
             KeyboardAction::ZoomOut => {
                 let zoom_anchor = self.zoom_anchor();
                 if let (Some(gpu), Some(position)) = (self.gpu.as_mut(), zoom_anchor) {
                     gpu.zoom_at(position, KEYBOARD_ZOOM_OUT_FACTOR);
                 }
-                OverlayEffect::None
             }
             KeyboardAction::ExposureDown => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.adjust_exposure(-EXPOSURE_STEP_STOPS);
                 }
-                OverlayEffect::Refresh
             }
             KeyboardAction::ExposureUp => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.adjust_exposure(EXPOSURE_STEP_STOPS);
                 }
-                OverlayEffect::Refresh
             }
             KeyboardAction::ResetViewAndExposure => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.reset_view_and_exposure();
                 }
-                OverlayEffect::Refresh
             }
             KeyboardAction::CycleBackground => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.cycle_background();
                 }
-                OverlayEffect::None
             }
             KeyboardAction::PanLeft => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.pan_by(KEYBOARD_PAN_STEP_PIXELS, 0.0);
                 }
-                OverlayEffect::None
             }
             KeyboardAction::PanRight => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.pan_by(-KEYBOARD_PAN_STEP_PIXELS, 0.0);
                 }
-                OverlayEffect::None
             }
             KeyboardAction::PanUp => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.pan_by(0.0, KEYBOARD_PAN_STEP_PIXELS);
                 }
-                OverlayEffect::None
             }
             KeyboardAction::PanDown => {
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.pan_by(0.0, -KEYBOARD_PAN_STEP_PIXELS);
                 }
-                OverlayEffect::None
             }
-        };
-        self.update_window_title();
-        if overlay_effect == OverlayEffect::Refresh {
-            self.refresh_metadata_overlay();
         }
+        self.update_window_title();
+        // Exposure, background and the sidebar show the result.
+        self.request_ui_pass();
     }
 
     fn handle_surface_resized(
@@ -741,18 +889,21 @@ impl Application {
             return;
         }
         self.sync_to_surface();
+        self.request_ui_pass();
         if let Some(window) = self.window.as_ref() {
             window.request_redraw();
         }
     }
 
     fn handle_scale_factor_changed(&mut self, event_loop: &dyn ActiveEventLoop, scale_factor: f64) {
+        if let Some(ui) = self.ui.as_mut() {
+            ui.set_scale_factor(scale_factor);
+        }
         if let (Some(gpu), Some(window)) = (self.gpu.as_mut(), self.window.as_ref()) {
             if let Err(error) = gpu.scale_factor_changed(window.surface_size(), scale_factor) {
                 self.fail(event_loop, RuntimeError::SurfaceScaleFactor(error));
             } else {
                 window.request_redraw();
-                self.refresh_metadata_overlay();
                 self.sync_to_surface();
             }
         }
@@ -794,7 +945,7 @@ impl Application {
         ) else {
             return;
         };
-        self.schedule_metadata_refresh(refresh);
+        self.note_display_refresh(refresh);
         // The startup report waits until Wayland has identified the window's
         // output and is printed by a redraw. When an idle window notices the
         // output here, nothing else may request one.
@@ -818,7 +969,7 @@ impl Application {
         ) else {
             return;
         };
-        self.schedule_metadata_refresh(refresh);
+        self.note_display_refresh(refresh);
         self.note_pointer_activity(Instant::now());
     }
 
@@ -865,7 +1016,7 @@ impl Application {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "failed to decode dropped file paths");
-                    PendingDropData::Unsupported
+                    PendingDropData::Unreadable
                 }
             };
             self.finish_pending_drop_if_ready();
@@ -1013,6 +1164,10 @@ impl Application {
     }
 
     fn handle_redraw(&mut self, event_loop: &dyn ActiveEventLoop) {
+        // Present the current UI, also where a live resize redraws without
+        // returning to the event loop's idle point. This frame shows it, so
+        // no other redraw is needed.
+        self.run_due_ui_passes(Instant::now());
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
@@ -1067,7 +1222,7 @@ impl Application {
             }
         };
         if let Some(refresh) = display_refresh {
-            self.schedule_metadata_refresh(refresh);
+            self.note_display_refresh(refresh);
         }
         self.sync_to_surface();
     }
@@ -1105,16 +1260,12 @@ fn fullscreen_cursor_hide_deadline(
 fn next_wake_deadline(
     prefetch_deadline: Option<Instant>,
     cursor_hide_deadline: Option<Instant>,
-    metadata_refresh_deadline: Option<Instant>,
+    ui_deadline: Option<Instant>,
 ) -> Option<Instant> {
-    [
-        prefetch_deadline,
-        cursor_hide_deadline,
-        metadata_refresh_deadline,
-    ]
-    .into_iter()
-    .flatten()
-    .min()
+    [prefetch_deadline, cursor_hide_deadline, ui_deadline]
+        .into_iter()
+        .flatten()
+        .min()
 }
 
 #[derive(Debug)]
@@ -1127,12 +1278,16 @@ enum UserEvent {
         generation: u64,
         direction: FolderDirection,
         source_path: PathBuf,
-        result: Result<Option<PathBuf>, FolderReadError>,
+        result: Result<Option<FolderPosition>, FolderReadError>,
     },
     NeighborPathsComplete {
         generation: u64,
         anchor_key: ImageKey,
         result: Result<NeighborPaths, FolderReadError>,
+    },
+    FolderPositionComplete {
+        path: PathBuf,
+        result: Result<Option<(usize, usize)>, FolderReadError>,
     },
     DisplayChanged,
     GpuFailure(gpu::GpuFailure),
@@ -1204,10 +1359,11 @@ impl ApplicationHandler for Application {
                     return;
                 }
                 window.request_redraw();
+                self.ui = Some(UiRuntime::new(window.scale_factor()));
                 self.gpu = Some(gpu);
                 self.window = Some(window);
                 self.update_window_title();
-                self.refresh_metadata_overlay();
+                self.start_folder_position_lookup();
                 self.update_cursor();
                 if let Some(window) = self.window.as_ref() {
                     window.set_cursor_visible(self.cursor_visibility == CursorVisibility::Visible);
@@ -1249,18 +1405,24 @@ impl ApplicationHandler for Application {
             self.start_neighbor_lookup();
         }
         self.hide_fullscreen_cursor_if_due(now);
-        if self
-            .metadata_refresh_deadline
-            .is_some_and(|deadline| now >= deadline)
+        // Every event ends here, so a notice from any of them reaches the
+        // UI. It waits in the session until the UI exists.
+        if let Some(ui) = self.ui.as_mut()
+            && let Some(notice) = self.session.take_notice()
         {
-            self.refresh_metadata_overlay();
+            ui.show_notice(notice);
+        }
+        if self.run_due_ui_passes(now)
+            && let Some(window) = self.window.as_ref()
+        {
+            window.request_redraw();
         }
 
         let prefetch_deadline = self.session.prefetch_deadline();
         let next_deadline = next_wake_deadline(
             prefetch_deadline,
             self.cursor_hide_deadline,
-            self.metadata_refresh_deadline,
+            self.ui.as_ref().and_then(UiRuntime::deadline),
         );
 
         #[cfg(target_os = "linux")]
@@ -1293,6 +1455,14 @@ impl ApplicationHandler for Application {
         _window_id: WindowId,
         event: WindowEvent,
     ) {
+        // The UI sees pointer input first. What it consumes, such as a click
+        // on a button or a wheel turn over the sidebar, does not also reach
+        // the image.
+        let ui_consumed = self
+            .ui
+            .as_mut()
+            .is_some_and(|ui| ui.on_window_event(&event));
+        let pointer_over_ui = self.ui.as_ref().is_some_and(UiRuntime::pointer_over_ui);
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::SurfaceResized(size) => {
@@ -1304,9 +1474,6 @@ impl ApplicationHandler for Application {
             WindowEvent::Moved(_) => self.handle_window_moved(event_loop),
             WindowEvent::Focused(focused) => self.handle_focus_changed(event_loop, focused),
             WindowEvent::Occluded(false) => {
-                if self.metadata_visible {
-                    self.refresh_metadata_overlay();
-                }
                 if let Some(window) = self.window.as_ref() {
                     window.request_redraw();
                 }
@@ -1320,10 +1487,25 @@ impl ApplicationHandler for Application {
             WindowEvent::PointerEntered { position, .. } => self.handle_pointer_entered(position),
             WindowEvent::PointerLeft { .. } => self.handle_pointer_departure(),
             WindowEvent::PointerMoved { position, .. } => self.handle_pointer_moved(position),
+            // A release always reaches the viewer, so that a drag that
+            // started on the image ends even over the UI.
+            WindowEvent::PointerButton { state, .. }
+                if ui_consumed && state == ElementState::Pressed =>
+            {
+                self.note_pointer_activity(Instant::now());
+            }
             WindowEvent::PointerButton { state, button, .. } => {
                 self.handle_pointer_button(state, &button);
             }
+            WindowEvent::MouseWheel { .. } if ui_consumed => {
+                self.note_pointer_activity(Instant::now());
+            }
             WindowEvent::MouseWheel { delta, .. } => self.handle_mouse_wheel(delta),
+            WindowEvent::PinchGesture { .. } | WindowEvent::PanGesture { .. }
+                if pointer_over_ui =>
+            {
+                self.note_pointer_activity(Instant::now());
+            }
             WindowEvent::PinchGesture { delta, phase, .. } => {
                 self.handle_pinch_gesture(delta, phase);
             }
@@ -1376,6 +1558,7 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
     })
     .map_err(RuntimeError::DecodeCoordinator)?;
     let mut application = Application {
+        applied_cursor: None,
         cursor_hide_deadline: None,
         cursor_position: None,
         cursor_visibility: CursorVisibility::Visible,
@@ -1389,6 +1572,8 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         event_receiver,
         event_sender,
         file_picker_state: FilePickerState::Closed,
+        folder_position: None,
+        navigation_position: None,
         fullscreen: FullscreenState::Windowed,
         gpu: None,
         gpu_options: gpu::GpuOptions {
@@ -1397,15 +1582,14 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
             diagnostics: cli.diagnostics,
             memory_limit_bytes: mib_to_bytes(cli.gpu_memory),
         },
+        info_visible: false,
         is_dragging: false,
         last_drag_position: None,
-        metadata_refresh_deadline: None,
-        metadata_visible: false,
         modifiers: ModifiersState::empty(),
         pending_drop: None,
         pinch_fit_block: None,
         primary_click: PrimaryClickTracker::default(),
-        // No surface exists yet, so gain map images start as their SDR base
+        // No surface exists yet, so gain map images start as their SDR image
         // unless the output is forced to PQ.
         session: ImageSession::new(
             decoded_cache_bytes,
@@ -1413,6 +1597,9 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
             gpu::gain_map_rendition(cli.output, false),
         ),
         title_hdr_surface: None,
+        toolbar: cli.toolbar,
+        ui: None,
+        ui_cursor: None,
         window: None,
     };
 
@@ -1422,7 +1609,10 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
         application.select_path(absolute_path(path), None);
     }
 
-    let event_loop_result = event_loop.run_app_on_demand(&mut application);
+    let event_loop_result = event_loop
+        .run_on_demand_ext()
+        .expect("every desktop winit backend supports running on demand")
+        .run_app_on_demand(&mut application);
     application.shutdown();
     event_loop_result?;
     application

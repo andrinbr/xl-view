@@ -30,12 +30,12 @@ jobs:
         run: rustup toolchain install
 
       - name: Install Cargo tools
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # pin v2.87.30
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
         with:
-          tool: cargo-llvm-cov,cargo-deny,cargo-about@0.9.2
+          tool: cargo-llvm-cov,cargo-deny,cargo-about@0.9.3
 
       - name: Restore Rust build cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # pin v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
 
       - name: Check dependency licenses and sources
         run: cargo deny --locked check licenses sources
@@ -58,7 +58,7 @@ jobs:
         run: shellcheck scripts/*.sh packaging/linux/appimage/*.sh packaging/macos/*.sh
 
       - name: Install Vulkan SDK and Lavapipe
-        uses: jakoch/install-vulkan-sdk-action@37effcfa045411f8bfbbda26df2fd1b3bf3436fa # pin v1.6.0
+        uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # pin v1.8.1
         with:
           install_lavapipe: true
 
@@ -73,7 +73,7 @@ jobs:
 
       - name: SonarQube scan
         if: ${{ env.SONAR_TOKEN != '' }}
-        uses: SonarSource/sonarqube-scan-action@22918119ff8e1ca75a623e15c8296b6ea4fbe28f # pin v8.2.1
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # pin v8.5.1
         with:
           args: >
             -Dsonar.organization=${{ env.SONAR_ORGANIZATION }}
@@ -81,7 +81,7 @@ jobs:
 
       - name: SonarQube quality gate
         if: ${{ env.SONAR_TOKEN != '' && env.SONAR_QUALITY_GATE_ENABLED == 'true' }}
-        uses: SonarSource/sonarqube-quality-gate-action@cf038b0e0cdecfa9e56c198bbb7d21d751d62c3b # pin v1.2.0
+        uses: SonarSource/sonarqube-quality-gate-action@7a5fffe8e523c40e0c740b6bc2712ab503e52efa # pin v1.2.1
         with:
           pollingTimeoutSec: 600
 
@@ -100,7 +100,7 @@ jobs:
         run: rustup toolchain install
 
       - name: Restore Rust build cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # pin v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -120,7 +120,7 @@ jobs:
         run: rustup toolchain install
 
       - name: Restore Rust build cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # pin v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
 
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
@@ -189,12 +189,12 @@ jobs:
         run: rustup toolchain install
 
       - name: Install cargo-packager
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # pin v2.87.30
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
         with:
           tool: cargo-packager@0.11.8
 
       - name: Restore Rust build cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # pin v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
 
       - name: Build Windows packages
         shell: pwsh
@@ -226,12 +226,12 @@ jobs:
         run: rustup toolchain install
 
       - name: Install cargo-packager
-        uses: taiki-e/install-action@a4d3f3f761dcd95cce1b72cb61cb6d1963438177 # pin v2.87.30
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
         with:
           tool: cargo-packager@0.11.8
 
       - name: Restore Rust build cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # pin v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
 
       - name: Build macOS package
         run: ./packaging/macos/build-macos.sh

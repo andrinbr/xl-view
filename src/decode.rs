@@ -24,9 +24,9 @@
 //! Multi-frame animations stop after the first displayable frame. Complete
 //! EXIF/XMP collected by that point is retained, so later metadata may be absent.
 //!
-//! An ISO 21496-1 gain map in a `jhgm` box reconstructs the HDR alternate image
-//! from an SDR base image. A [`Rendition`] selects which of the two a decode
-//! produces.
+//! An ISO 21496-1 gain map in a `jhgm` box reconstructs the HDR image from an
+//! SDR base image, or the SDR image from an HDR base image. A [`Rendition`]
+//! selects which of the two a decode produces.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -164,6 +164,8 @@ pub enum SourceColorEncoding {
     },
     Icc {
         color_space: String,
+        /// The profile's own name, which only its author vouches for.
+        description: Option<String>,
         profile_bytes: usize,
     },
 }
@@ -344,10 +346,12 @@ impl DecodedTileStore {
                 let destination_index = usize_from_u32(output_x) * CANONICAL_BYTES_PER_PIXEL;
                 for (destination, bits) in destination_row
                     [destination_index..destination_index + CANONICAL_BYTES_PER_PIXEL]
-                    .chunks_exact_mut(2)
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
                     .zip(self.pixels[source_index])
                 {
-                    destination.copy_from_slice(&bits.to_le_bytes());
+                    *destination = bits.to_le_bytes();
                 }
             }
         }
@@ -384,25 +388,41 @@ pub struct LinearUnit {
     pub assumed: bool,
 }
 
-/// Which image of a gain map file a decode produces.
+/// Which image of a gain map file a decode produces. Either one can be the
+/// base image, and the gain map reconstructs the other one from it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Rendition {
-    /// The HDR image, reconstructed through the gain map when the base is SDR.
+    /// The HDR image.
     Hdr,
-    /// The base image, without applying its gain map.
+    /// The SDR image.
     Sdr,
+}
+
+impl std::fmt::Display for Rendition {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Hdr => "HDR",
+            Self::Sdr => "SDR",
+        })
+    }
 }
 
 /// What a decode did with the file's gain map.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum GainMapStatus {
-    /// The gain map reconstructed the HDR image from the SDR base image.
+    /// The gain map reconstructed the other rendition from the base image.
     Applied {
+        /// The rendition of the base image.
+        base: Rendition,
         /// Headroom of the reconstructed image above reference white.
         headroom_stops: f32,
     },
-    /// A usable gain map was left out because the SDR rendition was requested.
-    Available,
+    /// A usable gain map was left out because the base image's rendition was
+    /// requested.
+    Available {
+        /// The rendition of the base image.
+        base: Rendition,
+    },
     /// The gain map cannot be used, and the base image is shown for every rendition.
     NotApplied(GainMapSkipReason),
 }
@@ -411,18 +431,19 @@ impl GainMapStatus {
     /// Whether decoding again for `rendition` would produce the other image.
     #[must_use]
     pub fn differs_for(self, rendition: Rendition) -> bool {
-        matches!(
-            (self, rendition),
-            (Self::Applied { .. }, Rendition::Sdr) | (Self::Available, Rendition::Hdr)
-        )
+        match self {
+            // The reconstructed image is shown, so only the base image's own
+            // rendition needs another decode.
+            Self::Applied { base, .. } => rendition == base,
+            Self::Available { base } => rendition != base,
+            Self::NotApplied(_) => false,
+        }
     }
 }
 
 /// Why a gain map was not applied.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GainMapSkipReason {
-    /// The base image is the HDR one. Reconstructing an SDR image is unsupported.
-    HdrBase,
     /// Both images have the same headroom.
     NoHeadroom,
     /// The gain map exceeds the memory left beside the base image.
@@ -440,8 +461,7 @@ pub enum GainMapSkipReason {
 impl std::fmt::Display for GainMapSkipReason {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(match self {
-            Self::HdrBase => "HDR base",
-            Self::NoHeadroom => "no added headroom",
+            Self::NoHeadroom => "equal headrooms",
             Self::TooLarge => "over budget",
             Self::Malformed => "invalid data",
             Self::Unsupported => "unsupported",
@@ -458,7 +478,8 @@ pub struct DecodedImage {
     pub height: u32,
     pub source_dynamic_range: SourceDynamicRange,
     /// Peak used for presentation: measured from visible pixels for PQ, HLG,
-    /// linear and gain map reconstructed sources, and HDR reference white for SDR.
+    /// linear and gain map reconstructed HDR images, and HDR reference white
+    /// for SDR images, also for the SDR image of an HDR base.
     /// The measurement leaves out the brightest histogram bins while they hold
     /// no more than 0.01% of the visible pixels, so it is the exact maximum
     /// when no bin is left out. Pixels left out and brighter than the display
@@ -474,9 +495,10 @@ pub struct DecodedImage {
     /// Whether the source supports an HDR claim. PQ and HLG need a target above
     /// HDR reference white. Linear sources need a measured peak above it, and
     /// not XYB with the default target, where codec overshoot alone can produce
-    /// such a peak. An SDR base needs an applied gain map whose reconstructed
-    /// peak is above it. Both peaks are the source peak, so the brightest 0.01%
-    /// of the pixels alone do not make an HDR claim.
+    /// such a peak. An image that a gain map reconstructs needs a reconstructed
+    /// peak above it, whatever the base transfer, and the SDR image of an HDR
+    /// base never makes one. Both peaks are the source peak, so the brightest
+    /// 0.01% of the pixels alone do not make an HDR claim.
     pub hdr_source: bool,
     /// `None` when the file has no gain map.
     pub gain_map: Option<GainMapStatus>,
@@ -597,10 +619,7 @@ mod tests {
         let half_bits = (0..sample_count)
             .map(|index| u16::try_from(index * 61 % 0x7bff).unwrap())
             .collect::<Vec<_>>();
-        let pixels = half_bits
-            .chunks_exact(4)
-            .map(|channels| channels.try_into().unwrap())
-            .collect::<Vec<_>>();
+        let pixels = half_bits.as_chunks::<4>().0.to_vec();
         let store = DecodedTileStore::new(width, 1, 1, 1, 1, vec![[0.0; 4]], pixels);
         let mut actual = vec![0.0; sample_count];
 

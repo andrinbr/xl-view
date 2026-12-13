@@ -22,6 +22,10 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "black")]
     pub background: BackgroundMode,
 
+    /// Select whether the toolbar hides when idle, stays pinned or stays hidden.
+    #[arg(long, value_enum, default_value = "auto")]
+    pub toolbar: ToolbarMode,
+
     /// Decoded-image cache budget in MiB [default: 25% of system RAM, at least 2048, a value of 0 disables the cache]
     #[arg(long, value_name = "MIB")]
     pub cache: Option<u64>,
@@ -46,6 +50,14 @@ pub enum BackgroundMode {
     MiddleGray,
     White,
     Checkerboard,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, ValueEnum)]
+pub enum ToolbarMode {
+    #[default]
+    Auto,
+    Pinned,
+    Hidden,
 }
 
 impl BackgroundMode {
@@ -78,6 +90,7 @@ mod tests {
         let cli = Cli::try_parse_from(["xl-view"]).unwrap();
         assert_eq!(cli.output, OutputMode::Auto);
         assert_eq!(cli.background, BackgroundMode::Black);
+        assert_eq!(cli.toolbar, ToolbarMode::Auto);
         assert_eq!(cli.cache, None);
         assert_eq!(cli.gpu_memory, 1024);
         assert!(cli.image.is_none());
@@ -108,6 +121,18 @@ mod tests {
         ] {
             let cli = Cli::try_parse_from(["xl-view", "--background", argument]).unwrap();
             assert_eq!(cli.background, expected);
+        }
+    }
+
+    #[test]
+    fn parses_every_toolbar_mode() {
+        for (argument, expected) in [
+            ("auto", ToolbarMode::Auto),
+            ("pinned", ToolbarMode::Pinned),
+            ("hidden", ToolbarMode::Hidden),
+        ] {
+            let cli = Cli::try_parse_from(["xl-view", "--toolbar", argument]).unwrap();
+            assert_eq!(cli.toolbar, expected);
         }
     }
 

@@ -10,7 +10,7 @@ use quick_xml::name::{LocalName, Namespace, ResolveResult};
 
 use crate::units::mib_to_usize_bytes;
 
-const MAX_EXIF_TEXT_CHARACTERS: usize = 256;
+const MAX_TEXT_CHARACTERS: usize = 256;
 /// Largest EXIF or XMP payload parsed. XMP can embed images, such as the
 /// depth map and original of a portrait photo, but only its rating is read.
 pub(crate) const MAX_METADATA_BYTES: usize = mib_to_usize_bytes(16);
@@ -119,8 +119,16 @@ fn ascii(exif: &Exif, tag: Tag) -> Option<String> {
         }
         text.push_str(&String::from_utf8_lossy(value));
     }
+    normalize_text(&text)
+}
+
+/// Text from a file, made safe to display: control characters become
+/// spaces, whitespace runs collapse, byte order marks are dropped and the
+/// result is capped at 256 characters. `None` if nothing is left.
+pub(crate) fn normalize_text(text: &str) -> Option<String> {
     let text = text
         .chars()
+        .filter(|&character| character != '\u{feff}')
         .map(|character| {
             if character.is_control() {
                 ' '
@@ -134,7 +142,7 @@ fn ascii(exif: &Exif, tag: Tag) -> Option<String> {
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
-        .take(MAX_EXIF_TEXT_CHARACTERS)
+        .take(MAX_TEXT_CHARACTERS)
         .collect::<String>();
     (!normalized.is_empty()).then_some(normalized)
 }

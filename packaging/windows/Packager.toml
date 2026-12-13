@@ -2,14 +2,14 @@
 # fields such as the version in sync with Cargo.toml.
 name = "xl-view"
 product-name = "XL-View"
-version = "0.5.0"
-identifier = "io.github.andrinbr.xl_view"
+version = "0.6.0"
+identifier = "io.github.andrinbr.xl-view"
 description = "A minimalist HDR image viewer optimized for large images"
 authors = ["Andrin Brunner"]
 publisher = "Andrin Brunner"
 copyright = "Copyright 2026 Andrin Brunner and contributors"
 license-file = "../../LICENSE"
-icons = ["../../assets/icons/io.github.andrinbr.xl_view.ico"]
+icons = ["../../assets/icons/io.github.andrinbr.xl-view.ico"]
 formats = ["nsis"]
 
 binaries = [
@@ -24,9 +24,8 @@ resources = [
     { src = "../../LICENSE", target = "licenses/LICENSE" },
     { src = "../../COPYRIGHT", target = "licenses/COPYRIGHT" },
     { src = "../../docs/legal/THIRD-PARTY-LICENSES.html", target = "licenses/THIRD-PARTY-LICENSES.html" },
-    { src = "../../assets/fonts/AdwaitaSans-LICENSE.txt", target = "licenses/AdwaitaSans-LICENSE.txt" },
 ]
 
 [nsis]
-installer-icon = "../../assets/icons/io.github.andrinbr.xl_view.ico"
+installer-icon = "../../assets/icons/io.github.andrinbr.xl-view.ico"
 installer-mode = "currentUser"

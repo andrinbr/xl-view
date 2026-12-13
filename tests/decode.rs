@@ -137,7 +137,9 @@ fn pq_and_hlg_present_their_measured_peak_but_keep_the_target() {
         // None of these fixtures has glints to leave out, so it is the brightest
         // visible channel, before f16 storage rounding.
         let stored = pixels(&image)
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .filter(|pixel| pixel[3] > 0.0)
             .map(|pixel| pixel[0].max(pixel[1]).max(pixel[2]))
             .fold(0.0_f32, f32::max);
@@ -185,7 +187,7 @@ fn hdr_brightness_ramps_reach_their_declared_peaks() {
 
         let first_row = &pixels(&decoded)[..decoded.width as usize * 4];
         let mut previous = f32::NEG_INFINITY;
-        for pixel in first_row.chunks_exact(4) {
+        for pixel in first_row.as_chunks::<4>().0 {
             assert!(previous <= pixel[0]);
             previous = pixel[0];
         }
@@ -271,7 +273,7 @@ fn grayscale_is_expanded_to_rgb() {
     )
     .unwrap();
     assert_eq!((decoded.width, decoded.height), (3, 2));
-    for rgba in pixels(&decoded).chunks_exact(4) {
+    for rgba in pixels(&decoded).as_chunks::<4>().0 {
         assert_near(rgba[0], rgba[1], f32::EPSILON);
         assert_near(rgba[1], rgba[2], f32::EPSILON);
         assert_near(rgba[3], 1.0, f32::EPSILON);
@@ -342,8 +344,10 @@ fn straight_and_associated_alpha_return_straight_working_pixels() {
     )
     .unwrap();
     for (straight, associated) in pixels(&decoded)
-        .chunks_exact(4)
-        .zip(pixels(&associated).chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(pixels(&associated).as_chunks::<4>().0)
     {
         assert_near(straight[3], associated[3], 0.000_01);
         if straight[3] > 0.0 {
@@ -368,14 +372,15 @@ fn icc_profile_is_reported_and_applied() {
     )
     .unwrap();
     assert!(matches!(
-        icc.metadata.color_encoding,
+        &icc.metadata.color_encoding,
         SourceColorEncoding::Icc {
+            description: Some(name),
             profile_bytes: 21_012,
             ..
-        }
+        } if name == "Compatible with Adobe RGB (1998)"
     ));
     assert_eq!((icc.width, icc.height), (3, 2));
-    for (actual, expected) in pixels(&icc).chunks_exact(4).zip([
+    for (actual, expected) in pixels(&icc).as_chunks::<4>().0.iter().zip([
         [0.877_19, 0.096_56, 0.022_83, 1.0],
         [0.077_64_f32, 0.891_48, 0.042_97, 1.0],
         [0.045_05, 0.011_72, 0.933_59, 1.0],
@@ -394,7 +399,7 @@ fn animation_first_frame_pixels_are_stable() {
     )
     .unwrap();
     assert_eq!((animation.width, animation.height), (2, 2));
-    for pixel in pixels(&animation).chunks_exact(4) {
+    for pixel in pixels(&animation).as_chunks::<4>().0 {
         for (actual, expected) in pixel.iter().zip([0.043_32_f32, 0.011_36, 0.895_61, 1.0]) {
             assert_near(*actual, expected, 0.001);
         }
@@ -488,7 +493,12 @@ fn unified_store_preserves_canonical_pixels_and_clamps_gutters() {
     store
         .read_canonical_row_range_rgba_f32(0, 0, &mut canonical_row)
         .unwrap();
-    for (canonical, straight) in canonical_row.chunks_exact(4).zip(expected.chunks_exact(4)) {
+    for (canonical, straight) in canonical_row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0)
+    {
         for channel in 0..3 {
             assert_near(canonical[channel], straight[channel] * straight[3], 0.001);
         }
@@ -559,7 +569,7 @@ fn hdr_with_srgb_and_p3_primaries_linearizes_before_gamut_conversion() {
                 DecodeLimits::from_memory_ceiling_mib(4),
             )
             .unwrap();
-            for (actual, source) in pixels(&image).chunks_exact(4).zip(samples) {
+            for (actual, source) in pixels(&image).as_chunks::<4>().0.iter().zip(samples) {
                 let linear = source.map(|v| {
                     let quantized = half::f16::from_f32(v).to_f32();
                     if transfer == "PQ" {
@@ -622,8 +632,11 @@ fn vardct_uses_actual_output_profile_and_preserves_embedded_icc_metadata() {
     )
     .unwrap();
     assert!(matches!(
-        image.metadata.color_encoding,
-        SourceColorEncoding::Icc { .. }
+        &image.metadata.color_encoding,
+        SourceColorEncoding::Icc {
+            description: Some(name),
+            ..
+        } if name == "Compatible with Adobe RGB (1998)"
     ));
     assert_eq!(image.source_dynamic_range, SourceDynamicRange::Sdr);
     assert_eq!(image.source_peak.nits().to_bits(), 203.0_f64.to_bits());
@@ -637,7 +650,7 @@ fn vardct_uses_actual_output_profile_and_preserves_embedded_icc_metadata() {
         [0.223_782_78, 0.224_218_55, 0.199_495_75],
         [0.000_203_404_34, -0.000_251_546_47, 0.001_409_266_7],
     ];
-    for (actual, expected) in pixels(&image).chunks_exact(4).zip(expected) {
+    for (actual, expected) in pixels(&image).as_chunks::<4>().0.iter().zip(expected) {
         for channel in 0..3 {
             // Source-channel half rounding propagates through the gamut
             // matrix, so small destination channels need an absolute bound.
@@ -677,7 +690,7 @@ fn hdr_vardct_and_already_linear_grayscale_use_the_hdr_reference_white() {
     for (name, range, expected, relative_error) in cases {
         let image = decode_file(&fixture(name), DecodeLimits::from_memory_ceiling_mib(4)).unwrap();
         assert_eq!(image.source_dynamic_range, range);
-        for (actual, expected) in pixels(&image).chunks_exact(4).zip(expected) {
+        for (actual, expected) in pixels(&image).as_chunks::<4>().0.iter().zip(expected) {
             for channel in 0..3 {
                 assert_near(
                     actual[channel],
@@ -716,8 +729,10 @@ fn native_linear_patterns_match_the_absolute_hlg_reference() {
             0.0,
         );
         for (index, (actual, expected)) in pixels(&image)
-            .chunks_exact(4)
-            .zip(pixels(&reference).chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(pixels(&reference).as_chunks::<4>().0)
             .enumerate()
         {
             let x = index % 1024;
@@ -768,8 +783,8 @@ fn default_target_linear_peaks_are_measured_but_only_exact_samples_claim_hdr() {
     assert_eq!(exact.source_peak.nits().to_bits(), 812.0_f64.to_bits());
     assert!(exact.hdr_source);
     let neutral = [0.0, 0.25, 0.5, 1.0, 1.5, 2.0, 4.0];
-    for (pixel, expected) in pixels(&exact).chunks_exact(4).zip(neutral) {
-        assert_eq!(pixel, [expected, expected, expected, 1.0]);
+    for (pixel, expected) in pixels(&exact).as_chunks::<4>().0.iter().zip(neutral) {
+        assert_eq!(*pixel, [expected, expected, expected, 1.0]);
     }
 
     let lossy = decode_file(&fixture("linear-xyb-sdr.jxl"), limits).unwrap();

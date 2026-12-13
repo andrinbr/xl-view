@@ -232,7 +232,6 @@ fn try_request_vulkan_device(
 }
 
 #[cfg(test)]
-#[expect(clippy::float_cmp)]
 mod tests {
     use super::*;
 

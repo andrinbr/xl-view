@@ -50,12 +50,42 @@ impl FolderReadError {
             source,
         }
     }
+
+    /// A short reason for a toast. The log keeps the full error.
+    pub(super) fn reason(&self) -> &'static str {
+        io_failure_reason(&self.source)
+    }
+}
+
+/// A short reason why a file or folder could not be read, for a toast. It
+/// leaves out the path and the system's error code.
+pub(super) fn io_failure_reason(error: &io::Error) -> &'static str {
+    match error.kind() {
+        io::ErrorKind::NotFound => "not found",
+        io::ErrorKind::PermissionDenied => "permission denied",
+        _ => "could not be read",
+    }
+}
+
+/// The toast for a file that failed to open, such as
+/// "Failed to open image.jxl: not found".
+pub(super) fn open_failure(path: &Path, reason: &str) -> String {
+    format!("Failed to open {}: {reason}", file_name(path))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FolderDirection {
     Previous,
     Next,
+}
+
+/// Where an image lies among those that folder navigation visits.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct FolderPosition {
+    pub(super) path: PathBuf,
+    /// One-based.
+    pub(super) index: usize,
+    pub(super) count: usize,
 }
 
 #[derive(Debug)]
@@ -144,20 +174,55 @@ pub(super) fn select_image_file(
     }
 }
 
+/// The image before or after `current_path`, with its place in the folder
+/// like `folder_position` finds it.
 pub(super) fn adjacent_image_path(
     current_path: &Path,
     direction: FolderDirection,
-) -> Result<Option<PathBuf>, FolderReadError> {
-    let neighbors = neighboring_image_paths(current_path)?;
-    Ok(match direction {
-        FolderDirection::Previous => neighbors.previous,
-        FolderDirection::Next => neighbors.next,
-    })
+) -> Result<Option<FolderPosition>, FolderReadError> {
+    let mut paths = sorted_folder_images(current_path)?;
+    let Some(adjacent) = choose_adjacent_path(&paths, current_path, direction) else {
+        return Ok(None);
+    };
+    // A hidden image is only listed while it is the one shown.
+    if is_hidden_path(current_path) {
+        paths.retain(|path| path.file_name() != current_path.file_name());
+    }
+    Ok(paths
+        .iter()
+        .position(|path| *path == adjacent)
+        .map(|index| FolderPosition {
+            path: adjacent,
+            index: index + 1,
+            count: paths.len(),
+        }))
 }
 
 pub(super) fn neighboring_image_paths(
     current_path: &Path,
 ) -> Result<NeighborPaths, FolderReadError> {
+    let paths = sorted_folder_images(current_path)?;
+    Ok(NeighborPaths {
+        previous: choose_adjacent_path(&paths, current_path, FolderDirection::Previous),
+        next: choose_adjacent_path(&paths, current_path, FolderDirection::Next),
+    })
+}
+
+/// The one-based index of `current_path` among the images that folder
+/// navigation visits, and their count.
+pub(super) fn folder_position(
+    current_path: &Path,
+) -> Result<Option<(usize, usize)>, FolderReadError> {
+    let paths = sorted_folder_images(current_path)?;
+    let current_name = current_path.file_name();
+    Ok(paths
+        .iter()
+        .position(|path| path.file_name() == current_name)
+        .map(|index| (index + 1, paths.len())))
+}
+
+/// The images that folder navigation visits from `current_path`, in order.
+fn sorted_folder_images(current_path: &Path) -> Result<Vec<PathBuf>, FolderReadError> {
     let parent = current_path.parent().unwrap_or_else(|| Path::new("."));
     let current_name = current_path.file_name();
     let entries =
@@ -179,10 +244,7 @@ pub(super) fn neighboring_image_paths(
         let name = file_name(path);
         (name.to_lowercase(), name)
     });
-    Ok(NeighborPaths {
-        previous: choose_adjacent_path(&paths, current_path, FolderDirection::Previous),
-        next: choose_adjacent_path(&paths, current_path, FolderDirection::Next),
-    })
+    Ok(paths)
 }
 
 fn choose_adjacent_path(
@@ -246,11 +308,28 @@ mod tests {
 
         let visible_neighbors = neighboring_image_paths(&first).unwrap();
         assert_eq!(visible_neighbors.previous, None);
-        assert_eq!(visible_neighbors.next, Some(second));
+        assert_eq!(visible_neighbors.next, Some(second.clone()));
 
         let hidden_neighbors = neighboring_image_paths(&hidden).unwrap();
         assert_eq!(hidden_neighbors.previous, None);
-        assert_eq!(hidden_neighbors.next, Some(first));
+        assert_eq!(hidden_neighbors.next, Some(first.clone()));
+
+        // The position counts what navigation visits, so a hidden image
+        // counts only while it is the one shown.
+        assert_eq!(folder_position(&first).unwrap(), Some((1, 2)));
+        assert_eq!(folder_position(&second).unwrap(), Some((2, 2)));
+        assert_eq!(folder_position(&hidden).unwrap(), Some((1, 3)));
+        let missing = directory.path().join("missing.jxl");
+        assert_eq!(folder_position(&missing).unwrap(), None);
+        // Navigation finds the same place for the image it opens.
+        let next = |path: &Path| adjacent_image_path(path, FolderDirection::Next).unwrap();
+        let place = |path: &Path, index| FolderPosition {
+            path: path.to_path_buf(),
+            index,
+            count: 2,
+        };
+        assert_eq!(next(&first), Some(place(&second, 2)));
+        assert_eq!(next(&hidden), Some(place(&first, 1)));
     }
 
     #[cfg(target_os = "windows")]

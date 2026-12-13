@@ -68,7 +68,6 @@ try {
         "LICENSE"
         "COPYRIGHT"
         "docs\legal\THIRD-PARTY-LICENSES.html"
-        "assets\fonts\AdwaitaSans-LICENSE.txt"
     )
     foreach ($relativePath in $licenses) {
         $source = Join-Path $repositoryRoot $relativePath

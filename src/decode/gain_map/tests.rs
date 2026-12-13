@@ -306,6 +306,7 @@ fn metadata_rejects_reserved_flags_and_unusable_values() {
         (0, (1, 1)),    // minimum above the maximum
         (1, (200, 1)),  // maximum gain overflows f32
         (0, (-200, 1)), // minimum gain underflows to zero
+        (0, (-130, 1)), // minimum gain overflows f32 when an HDR base divides by it
         (4, (1, 0)),    // offset with a zero denominator
     ] {
         let mut channel = UNIT;
@@ -471,21 +472,37 @@ fn gain_map(
     space: Option<GainSpace>,
     base: (u32, u32),
 ) -> GainMap {
+    gain_map_for(Rendition::Sdr, samples, channels, space, base)
+}
+
+/// A gain map for a base image of `base_rendition`, with headrooms and a
+/// transfer that agree with it.
+fn gain_map_for(
+    base_rendition: Rendition,
+    samples: Samples,
+    channels: [Channel; 3],
+    space: Option<GainSpace>,
+    base: (u32, u32),
+) -> GainMap {
+    let (base_headroom, alternate_headroom, dynamic_range) = match base_rendition {
+        Rendition::Sdr => (0.0, 1.0, SourceDynamicRange::Sdr),
+        Rendition::Hdr => (1.0, 0.0, SourceDynamicRange::Pq),
+    };
     let metadata = Metadata {
         base_color_space: true,
-        base_headroom: 0.0,
-        alternate_headroom: 1.0,
+        base_headroom,
+        alternate_headroom,
         channels,
     };
     let base = BaseImage {
         width: base.0,
         height: base.1,
         encoding: None,
-        dynamic_range: SourceDynamicRange::Sdr,
+        dynamic_range,
         identity_orientation: true,
         animated: false,
     };
-    GainMap::new(samples, &metadata, space, &base)
+    GainMap::new(samples, &metadata, space, &base, base_rendition)
 }
 
 fn samples(width: usize, height: usize, channels: usize, data: &[u16]) -> Samples {
@@ -498,11 +515,11 @@ fn samples(width: usize, height: usize, channels: usize, data: &[u16]) -> Sample
     }
 }
 
-/// The ISO 21496-1 formula in double precision.
-fn reference(base: f64, sample: f64, parameters: Parameters) -> f64 {
+/// The ISO 21496-1 formula in double precision. `weight` is -1 for an HDR base.
+fn reference(base: f64, sample: f64, parameters: Parameters, weight: f64) -> f64 {
     let (gain_min, gain_max, gamma, (base_offset, alternate_offset)) = parameters;
     let log_gain = gain_min + sample.powf(1.0 / gamma) * (gain_max - gain_min);
-    (base + f64::from(base_offset)) * log_gain.exp2() - f64::from(alternate_offset)
+    (base + f64::from(base_offset)) * (log_gain * weight).exp2() - f64::from(alternate_offset)
 }
 
 #[test]
@@ -517,29 +534,58 @@ fn full_size_maps_follow_the_gain_formula_per_channel() {
     let codes = [
         0, 1, 255, 12_345, 40_000, 65_534, 65_535, 30_000, 77, 9, 65_000, 3,
     ];
-    let map = gain_map(samples(2, 2, 3, &codes), channels, None, (2, 2));
     let base = [
         0.0, 0.25, 1.0, 0.5, 0.75, 0.125, 1.0, 1.0, 1.0, 0.01, 0.9, 0.3_f32,
     ];
-
-    // The second row alone, to check the pixel offset.
-    let mut row = base[6..].to_vec();
-    map.apply(&mut row, 2);
-    let mut rgb = base.to_vec();
-    map.apply(&mut rgb, 0);
-    assert_eq!(rgb[6..], row);
-
-    for (index, actual) in rgb.iter().enumerate() {
-        let expected = reference(
-            f64::from(base[index]),
-            f64::from(codes[index]) / 65_535.0,
-            parameters[index % 3],
+    // An HDR base image divides by the same gains.
+    for (base_rendition, weight) in [(Rendition::Sdr, 1.0), (Rendition::Hdr, -1.0)] {
+        let map = gain_map_for(
+            base_rendition,
+            samples(2, 2, 3, &codes),
+            channels,
+            None,
+            (2, 2),
         );
-        assert!(
-            (f64::from(*actual) - expected).abs() <= expected.abs() * 1e-5 + 1e-6,
-            "sample {index}: {actual} vs {expected}"
-        );
+
+        // The second row alone, to check the pixel offset.
+        let mut row = base[6..].to_vec();
+        map.apply(&mut row, 2);
+        let mut rgb = base.to_vec();
+        map.apply(&mut rgb, 0);
+        assert_eq!(rgb[6..], row);
+
+        for (index, actual) in rgb.iter().enumerate() {
+            let expected = reference(
+                f64::from(base[index]),
+                f64::from(codes[index]) / 65_535.0,
+                parameters[index % 3],
+                weight,
+            );
+            assert!(
+                (f64::from(*actual) - expected).abs() <= expected.abs() * 1e-5 + 1e-6,
+                "{base_rendition} base, sample {index}: {actual} vs {expected}"
+            );
+        }
     }
+}
+
+#[test]
+fn an_hdr_base_image_divides_by_the_gains() {
+    // One stop of gain turns HDR 2 into SDR 1, where an SDR base would give
+    // 4.75. The base offset is added before the gain, and the alternate offset
+    // is subtracted after it. Swapped offsets would give 0.625.
+    let one_stop = channel(1.0, 1.0, 1.0, (0.5, 0.25));
+    let map = gain_map_for(
+        Rendition::Hdr,
+        samples(1, 1, 1, &[0]),
+        [one_stop; 3],
+        None,
+        (1, 1),
+    );
+    assert!(map.reconstructs_sdr);
+    let mut rgb = [2.0_f32; 3];
+    map.apply(&mut rgb, 0);
+    assert_eq!(rgb, [1.0; 3]);
 }
 
 #[test]
@@ -550,7 +596,12 @@ fn smaller_maps_are_sampled_bilinearly_at_pixel_centers() {
     let map = gain_map(samples(2, 1, 1, &[0, 65_535]), [linear; 3], None, (4, 2));
     let mut rgb = vec![1.0_f32; 4 * 2 * 3];
     map.apply(&mut rgb, 0);
-    for (pixel, weight) in rgb.chunks_exact(3).zip([0.0, 0.25, 0.75, 1.0].repeat(2)) {
+    for (pixel, weight) in rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip([0.0, 0.25, 0.75, 1.0].repeat(2))
+    {
         let expected = (4.0_f32 * weight).exp2();
         for value in pixel {
             assert!(
@@ -564,7 +615,12 @@ fn smaller_maps_are_sampled_bilinearly_at_pixel_centers() {
     let map = gain_map(samples(1, 2, 1, &[0, 65_535]), [linear; 3], None, (1, 4));
     let mut rgb = vec![1.0_f32; 4 * 3];
     map.apply(&mut rgb, 0);
-    for (pixel, weight) in rgb.chunks_exact(3).zip([0.0_f32, 0.25, 0.75, 1.0]) {
+    for (pixel, weight) in rgb
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .zip([0.0_f32, 0.25, 0.75, 1.0])
+    {
         let expected = (4.0 * weight).exp2();
         assert!((pixel[0] - expected).abs() <= expected * 2e-4);
     }
@@ -585,8 +641,8 @@ fn samples_between_codes_follow_the_formula_where_it_is_steep() {
     map.apply(&mut rgb, 0);
 
     // Pixel centers fall at 0, 0.25, 0.75 and 1 between the two samples.
-    for (pixel, code) in rgb.chunks_exact(3).zip([0.0, 0.25, 0.75, 1.0]) {
-        let expected = reference(1.0, code / 65_535.0, steep);
+    for (pixel, code) in rgb.as_chunks::<3>().0.iter().zip([0.0, 0.25, 0.75, 1.0]) {
+        let expected = reference(1.0, code / 65_535.0, steep, 1.0);
         assert!(
             (f64::from(pixel[0]) - expected).abs() <= 1e-5,
             "{} vs {expected}",

@@ -12,6 +12,7 @@ mod error;
 mod gpu;
 #[cfg(test)]
 mod test_utils;
+mod ui;
 
 use std::process::ExitCode;
 
@@ -22,8 +23,9 @@ const APPLICATION_ID: &str = "io.github.andrinbr.xl-view";
 const APPLICATION_NAME: &str = "XL-View";
 
 fn main() -> ExitCode {
-    #[cfg(all(target_os = "windows", not(debug_assertions)))]
-    // Attach to the parent console on windows when one is available.
+    #[cfg(target_os = "windows")]
+    // Attach to the parent console on windows when one is available. Debug builds
+    // already have a console, so the call fails there and is ignored.
     let _ = winsafe::AttachConsole(winsafe::PidParent::Parent);
 
     // Configure diagnostics before starting the application

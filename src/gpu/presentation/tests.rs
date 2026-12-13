@@ -5,10 +5,10 @@ fn distinct_parameters() -> PresentationParams {
         pq_output: true,
         content_mode: ContentMode::DecodedImage,
         background_mode: 17,
-        hdr_reference_white_nits: 5.0,
-        source_peak_nits: 6.0,
+        presentation_white_nits: 5.0,
+        effective_source_peak_nits: 6.0,
         output_peak_nits: 7.0,
-        exposure_stops: 8.0,
+        exposure_scale: 8.0,
         effective_source_peak_pq: 9.0,
         output_peak_pq: 10.0,
         viewport_width: 11,
@@ -18,7 +18,6 @@ fn distinct_parameters() -> PresentationParams {
         view_center_x: 15.0,
         view_center_y: 16.0,
         view_scale: 17.0,
-        center_ui: true,
         tiled_image: true,
         tile_size: 22,
         tile_columns: 23,
@@ -35,10 +34,10 @@ fn parameters_serialize_in_wgsl_word_order() {
             1,                  // 0: pq_output
             2,                  // 1: content_mode
             17,                 // 2: background_mode
-            5.0_f32.to_bits(),  // 3: hdr_reference_white_nits
-            6.0_f32.to_bits(),  // 4: source_peak_nits
+            5.0_f32.to_bits(),  // 3: presentation_white_nits
+            6.0_f32.to_bits(),  // 4: effective_source_peak_nits
             7.0_f32.to_bits(),  // 5: output_peak_nits
-            8.0_f32.to_bits(),  // 6: exposure_stops
+            8.0_f32.to_bits(),  // 6: exposure_scale
             9.0_f32.to_bits(),  // 7: effective_source_peak_pq
             10.0_f32.to_bits(), // 8: output_peak_pq
             11,                 // 9: viewport_width
@@ -48,12 +47,11 @@ fn parameters_serialize_in_wgsl_word_order() {
             15.0_f32.to_bits(), // 13: view_center_x
             16.0_f32.to_bits(), // 14: view_center_y
             17.0_f32.to_bits(), // 15: view_scale
-            1,                  // 16: center_ui
-            1,                  // 17: tiled_image
-            22,                 // 18: tile_size
-            23,                 // 19: tile_columns
-            24,                 // 20: tile_gutter
-            1,                  // 21: resampled_viewport
+            1,                  // 16: tiled_image
+            22,                 // 17: tile_size
+            23,                 // 18: tile_columns
+            24,                 // 19: tile_gutter
+            1,                  // 20: resampled_viewport
         ]
     );
 }
@@ -77,34 +75,37 @@ fn content_modes_match_the_shader_constants() {
     }
 }
 
-#[test]
-fn rust_serializer_tracks_the_wgsl_field_sequence() {
+/// The field names of a WGSL struct in `presentation.wgsl`, in order.
+fn wgsl_struct_fields(name: &str) -> Vec<&'static str> {
     let shader = include_str!("../shaders/presentation.wgsl");
     let (_, after_start) = shader
-        .split_once("struct Params {")
-        .expect("presentation shader declares Params");
+        .split_once(&format!("struct {name} {{"))
+        .expect("presentation shader declares the struct");
     let (body, _) = after_start
         .split_once('}')
-        .expect("presentation Params declaration is closed");
-    let fields = body
-        .lines()
+        .expect("the struct declaration is closed");
+    body.lines()
         .filter_map(|line| {
             line.trim()
                 .strip_suffix(',')
                 .and_then(|line| line.split_once(':'))
                 .map(|(name, _)| name.trim())
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+#[test]
+fn rust_serializer_tracks_the_wgsl_field_sequence() {
     assert_eq!(
-        fields,
+        wgsl_struct_fields("Params"),
         [
             "pq_output",
             "content_mode",
             "background_mode",
-            "hdr_reference_white_nits",
-            "source_peak_nits",
+            "presentation_white_nits",
+            "effective_source_peak_nits",
             "output_peak_nits",
-            "exposure_stops",
+            "exposure_scale",
             "effective_source_peak_pq",
             "output_peak_pq",
             "viewport_width",
@@ -114,7 +115,6 @@ fn rust_serializer_tracks_the_wgsl_field_sequence() {
             "view_center_x",
             "view_center_y",
             "view_scale",
-            "center_ui",
             "tiled_image",
             "tile_size",
             "tile_columns",
@@ -122,6 +122,56 @@ fn rust_serializer_tracks_the_wgsl_field_sequence() {
             "resampled_viewport",
         ]
     );
+}
+
+#[test]
+fn blur_panels_serialize_in_wgsl_layout() {
+    assert_eq!(
+        wgsl_struct_fields("BlurPanels"),
+        [
+            "count",
+            "radius",
+            "reserved_0",
+            "reserved_1",
+            "bounds",
+            "shape"
+        ]
+    );
+    let shader = include_str!("../shaders/presentation.wgsl");
+    assert!(shader.contains(&format!("const MAX_BLUR_PANELS: u32 = {MAX_BLUR_PANELS}u;")));
+
+    let panel = |offset: f32, opacity: f32| BlurPanel {
+        left: offset,
+        top: offset + 1.0,
+        right: offset + 2.0,
+        bottom: offset + 3.0,
+        corner_radius: offset + 4.0,
+        opacity,
+    };
+    let panels = BlurPanels {
+        // A fourth panel is dropped, and opacity is clamped to 0..=1.
+        panels: vec![
+            panel(10.0, 2.0),
+            panel(20.0, -1.0),
+            panel(30.0, 0.5),
+            panel(40.0, 1.0),
+        ],
+        radius: 7.0,
+    };
+    let words = panels.to_words();
+    assert_eq!(words.len(), 4 + 8 * MAX_BLUR_PANELS);
+    assert_eq!(words[..4], [3, 7.0_f32.to_bits(), 0, 0]);
+    // The bounds of the three panels, then their shapes.
+    assert_eq!(words[4..8], [10.0_f32, 11.0, 12.0, 13.0].map(f32::to_bits));
+    assert_eq!(words[8..12], [20.0_f32, 21.0, 22.0, 23.0].map(f32::to_bits));
+    assert_eq!(
+        words[12..16],
+        [30.0_f32, 31.0, 32.0, 33.0].map(f32::to_bits)
+    );
+    assert_eq!(words[16..20], [14.0_f32.to_bits(), 1.0_f32.to_bits(), 0, 0]);
+    assert_eq!(words[20..24], [24.0_f32.to_bits(), 0.0_f32.to_bits(), 0, 0]);
+    assert_eq!(words[24..28], [34.0_f32.to_bits(), 0.5_f32.to_bits(), 0, 0]);
+    assert_eq!(BlurPanels::default().to_words(), [0; 28]);
 }
 
 #[test]
@@ -222,8 +272,10 @@ fn shader_dither_matches_cpu_reference() {
     receiver.recv().unwrap().unwrap();
     let mapped = readback.get_mapped_range(..).unwrap();
     let samples = mapped
-        .chunks_exact(4)
-        .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|bytes| f32::from_le_bytes(*bytes))
         .collect::<Vec<_>>();
     drop(mapped);
     readback.unmap();

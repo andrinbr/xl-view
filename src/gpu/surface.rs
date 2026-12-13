@@ -13,7 +13,8 @@ use winit::window::Window;
 use super::diagnostics::{self, ImageDiagnostics, ImageWorkDiagnostics};
 #[cfg(target_os = "linux")]
 use super::display_target::HdrUnavailableReason;
-use super::display_target::{DisplayTargetProvider, HdrTarget};
+use super::display_target::{DisplayTargetProvider, HdrTarget, OutputLuminance};
+use super::egui_layer::{EguiLayer, UiFrame};
 use super::hdr_metadata::{self, HdrMetadata, HdrSurface, SignalStatus};
 use super::mip::{create_rgba16f_texture, mip_level_count, rgba16f_texture_budget_bytes};
 #[cfg(test)]
@@ -23,13 +24,13 @@ use super::output::{
     select_required_surface, surface_configuration,
 };
 use super::presentation::{
-    ContentMode, PresentationBindings, PresentationParams, PresentationResources,
+    BlurPanel, BlurPanels, ContentMode, PresentationBindings, PresentationParams,
+    PresentationResources,
 };
 use super::resampling::{ViewportResampler, required_resampling_gpu_bytes};
 #[cfg(test)]
 use super::tiles::maximum_capacity;
 use super::tiles::{TileCache, tile_texture_extent, working_set_capacity};
-use super::ui::{OverlayImage, OverlaySection, render_empty_state, render_text_overlay};
 use super::upload::upload_staging_buffer_bytes;
 use super::view::ViewTransform;
 use super::{
@@ -40,10 +41,14 @@ use xl_view::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, pq_oetf};
 use xl_view::decode::{DecodedImage, DecodedTileStore, Rendition, TILE_GUTTER, TILE_SIZE};
 use xl_view::units::{BYTES_PER_MIB, bytes_to_mib};
 
+// Mirrored by HLG_PATTERN_SOURCE_PEAK_NITS in presentation.wgsl.
 const HLG_PATTERN_SOURCE_PEAK_NITS: f32 = 1_000.0;
 const FALLBACK_IMAGE_GPU_BYTES: u64 = 8;
 const FALLBACK_UPLOAD_STAGING_BUFFER_BYTES: usize = 256;
-const MAX_EXPOSURE_STOPS: f32 = 10.0;
+/// The limit for exposure in both directions, for the keys and the slider.
+/// PQ's maximum of 10,000 nits is 5.6 stops above SDR white, so -6 stops
+/// brings any highlight down to SDR white.
+pub const MAX_EXPOSURE_STOPS: f32 = 6.0;
 #[derive(Debug)]
 pub enum GpuFailure {
     DeviceLost {
@@ -276,7 +281,7 @@ pub struct GpuState {
     surface: HdrSurface<'static>,
     presentation: PresentationResources,
     image: ImageResources,
-    ui_texture: wgpu::Texture,
+    egui_layer: EguiLayer,
     image_sampler: wgpu::Sampler,
     hdr_metadata_status: SignalStatus,
     gpu_memory_limit_bytes: u64,
@@ -285,8 +290,17 @@ pub struct GpuState {
     selection: SurfaceSelection,
     #[cfg(target_os = "linux")]
     monitor_name: Option<String>,
-    ui_centered: bool,
     window: Arc<dyn Window>,
+}
+
+/// What the output shows, for the status line at the top of the sidebar.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OutputStatus {
+    pub hdr: bool,
+    /// Shown beside the HDR or SDR badge: the peak, or why HDR is off.
+    pub detail: String,
+    /// A problem with the HDR output.
+    pub problem: Option<String>,
 }
 
 #[expect(clippy::too_many_lines)] // Keeps surface/device/metadata initialization in one fallible transaction.
@@ -370,8 +384,7 @@ pub(super) fn initialize(
         tile_cache,
         viewport_resampler,
     };
-    let ui_texture = create_ui_texture(&device, &queue, &[0.0; 4], 1, 1)
-        .expect("a one-pixel transparent UI intermediate must fit");
+    let egui_layer = EguiLayer::new(&device, config.width, config.height);
     let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
         label: Some("image linear sampler"),
         mag_filter: wgpu::FilterMode::Linear,
@@ -388,13 +401,12 @@ pub(super) fn initialize(
         (config.width, config.height),
         None,
         diagnostics_pattern,
-        false,
     );
     let presentation = PresentationResources::new(
         &device,
         candidate.format,
         params,
-        &fallback_image_bindings.presentation(&ui_texture, &image_sampler),
+        &fallback_image_bindings.presentation(egui_layer.texture(), &image_sampler),
     );
 
     let workers = WorkerContext {
@@ -415,7 +427,7 @@ pub(super) fn initialize(
         surface,
         presentation,
         image: ImageResources::Fallback(fallback_image_bindings),
-        ui_texture,
+        egui_layer,
         image_sampler,
         hdr_metadata_status,
         gpu_memory_limit_bytes,
@@ -424,7 +436,6 @@ pub(super) fn initialize(
         selection,
         #[cfg(target_os = "linux")]
         monitor_name,
-        ui_centered: false,
         window,
     })
 }
@@ -468,7 +479,7 @@ fn viewer_device_descriptor() -> wgpu::DeviceDescriptor<'static> {
 
 fn output_hdr_metadata(selection: SurfaceSelection) -> Option<HdrMetadata> {
     is_hdr_color_space(selection.candidate().color_space)
-        .then(|| HdrMetadata::display_mapped_bt2020(selection.output_peak_nits()))
+        .then(|| HdrMetadata::display_mapped_bt2020(selection.output_luminance().peak_nits))
 }
 
 fn install_failure_callbacks(device: &wgpu::Device, report_failure: FailureReporter) {
@@ -505,26 +516,8 @@ fn create_coarse_texture(
     )
 }
 
-fn create_ui_texture(
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    pixels: &[f32],
-    width: u32,
-    height: u32,
-) -> Result<wgpu::Texture, io::Error> {
-    create_rgba16f_texture(
-        device,
-        queue,
-        pixels,
-        width,
-        height,
-        1,
-        "premultiplied linear-sRGB UI",
-    )
-}
-
-/// The rendition gain map images are shown in: their SDR base image unless
-/// the surface is HDR. `--output pq` ends on an HDR surface or fails, so it
+/// The rendition gain map images are shown in: their SDR image unless the
+/// surface is HDR. `--output pq` ends on an HDR surface or fails, so it
 /// need not wait for one, not even before the surface exists.
 pub(crate) const fn gain_map_rendition(output_mode: OutputMode, hdr_surface: bool) -> Rendition {
     if hdr_surface || matches!(output_mode, OutputMode::Pq) {
@@ -565,68 +558,52 @@ impl GpuState {
             .map_or(FALLBACK_IMAGE_GPU_BYTES, ImageState::gpu_budget_bytes)
     }
 
-    pub fn ui_summary_rows(&self) -> Vec<(String, String)> {
-        let candidate = self.selection.candidate();
-        let mut rows = vec![(
-            "Output surface".to_owned(),
-            format!(
-                "{} selected ({:?}/{:?})",
-                if self.is_hdr_surface() { "HDR" } else { "SDR" },
-                candidate.format,
-                candidate.color_space,
-            ),
-        )];
-        match self.selection.display_target() {
-            Ok(peak_nits) => rows.push(("Display peak".to_owned(), format!("{peak_nits:.0} nits"))),
-            Err(reason) => {
-                rows.push(("Display peak".to_owned(), format!("Unavailable ({reason})")));
-            }
-        }
+    pub fn output_status(&self) -> OutputStatus {
+        // Only Linux sends HDR metadata. Without it the compositor may tone
+        // map the image a second time.
         #[cfg(target_os = "linux")]
-        rows.push((
-            "HDR metadata".to_owned(),
-            self.hdr_metadata_summary().to_owned(),
-        ));
-        rows.push((
-            "Exposure".to_owned(),
-            format!("{:+.2} stops", self.rendering_options.exposure_stops),
-        ));
-        rows
+        let metadata_failed = is_hdr_color_space(self.selection.candidate().color_space)
+            && matches!(
+                self.hdr_metadata_status,
+                SignalStatus::Unsupported | SignalStatus::SurfaceUnavailable
+            );
+        #[cfg(not(target_os = "linux"))]
+        let metadata_failed = false;
+        output_status(self.selection, self.output_mode, metadata_failed)
     }
 
-    #[cfg(target_os = "linux")]
-    fn hdr_metadata_summary(&self) -> &'static str {
-        match self.hdr_metadata_status {
-            SignalStatus::Signaled => "Metadata signaled",
-            SignalStatus::NotRequested => "Metadata not requested",
-            SignalStatus::Unsupported => "Metadata unsupported",
-            SignalStatus::SurfaceUnavailable => "Metadata unavailable",
-        }
-    }
-
-    pub fn set_metadata_overlay(&mut self, sections: &[OverlaySection]) -> Result<(), io::Error> {
-        let overlay = render_text_overlay(sections, self.window.scale_factor());
-        self.set_ui_overlay(&overlay, false)
-    }
-
-    pub fn set_empty_state(&mut self) -> Result<(), io::Error> {
-        let overlay = render_empty_state(self.window.scale_factor());
-        self.set_ui_overlay(&overlay, true)
-    }
-
-    fn set_ui_overlay(&mut self, overlay: &OverlayImage, centered: bool) -> Result<(), io::Error> {
-        self.ui_texture = create_ui_texture(
-            &self.device,
+    /// Draws a UI pass, when it looks different from the last one, and
+    /// frosts the image behind its panels with a blur `blur_radius` physical
+    /// pixels wide. Returns whether either changed, so the window needs a
+    /// redraw.
+    pub fn render_ui(
+        &mut self,
+        frame: Option<UiFrame>,
+        panels: Vec<BlurPanel>,
+        blur_radius: f32,
+    ) -> bool {
+        let mut changed = self.presentation.set_blur_panels(
             &self.queue,
-            &overlay.pixels,
-            overlay.width,
-            overlay.height,
-        )?;
-        self.rebuild_image_bind_group();
-        self.ui_centered = centered;
-        self.update_params();
-        self.window.request_redraw();
-        Ok(())
+            BlurPanels {
+                panels,
+                radius: blur_radius,
+            },
+        );
+        if let Some(frame) = frame {
+            let size = [self.config.width, self.config.height];
+            // Every submission holds this lock, so that none splits a
+            // worker's upload.
+            let resized = {
+                let _submission_guard = lock_unpoisoned(&self.workers.submission_lock);
+                self.egui_layer
+                    .render(&self.device, &self.queue, frame, size)
+            };
+            if resized {
+                self.rebuild_image_bind_group();
+            }
+            changed = true;
+        }
+        changed
     }
 
     fn prepare_image_install(
@@ -761,10 +738,24 @@ impl GpuState {
         self.change_view(|view| view.pan_by(delta_x, delta_y));
     }
 
+    pub fn exposure_stops(&self) -> f32 {
+        self.rendering_options.exposure_stops
+    }
+
     pub fn adjust_exposure(&mut self, delta_stops: f32) {
-        self.rendering_options.exposure_stops = (self.rendering_options.exposure_stops
-            + delta_stops)
-            .clamp(-MAX_EXPOSURE_STOPS, MAX_EXPOSURE_STOPS);
+        self.set_exposure(self.rendering_options.exposure_stops + delta_stops);
+    }
+
+    pub fn set_exposure(&mut self, stops: f32) {
+        let stops = if stops.is_finite() {
+            stops.clamp(-MAX_EXPOSURE_STOPS, MAX_EXPOSURE_STOPS)
+        } else {
+            0.0
+        };
+        if stops.to_bits() == self.rendering_options.exposure_stops.to_bits() {
+            return;
+        }
+        self.rendering_options.exposure_stops = stops;
         self.update_params();
         self.window.request_redraw();
     }
@@ -787,8 +778,19 @@ impl GpuState {
         result
     }
 
+    pub fn background(&self) -> BackgroundMode {
+        self.rendering_options.background
+    }
+
     pub fn cycle_background(&mut self) {
-        self.rendering_options.background = next_background(self.rendering_options.background);
+        self.set_background(next_background(self.rendering_options.background));
+    }
+
+    pub fn set_background(&mut self, background: BackgroundMode) {
+        if background == self.rendering_options.background {
+            return;
+        }
+        self.rendering_options.background = background;
         self.update_params();
         self.window.request_redraw();
     }
@@ -966,7 +968,7 @@ impl GpuState {
         let bindings = self
             .image
             .bindings()
-            .presentation(&self.ui_texture, &self.image_sampler);
+            .presentation(self.egui_layer.texture(), &self.image_sampler);
         self.presentation
             .rebuild_bind_group(&self.device, &bindings);
     }
@@ -1214,7 +1216,7 @@ impl GpuState {
             let bindings = self
                 .image
                 .bindings()
-                .presentation(&self.ui_texture, &self.image_sampler);
+                .presentation(self.egui_layer.texture(), &self.image_sampler);
             self.presentation
                 .rebuild_pipeline(&self.device, candidate.format, &bindings);
         }
@@ -1273,20 +1275,25 @@ impl GpuState {
     fn apply_surface_selection(&mut self, selection: SurfaceSelection, reason: &str) -> bool {
         if selection.requires_surface_reconfiguration(self.selection) {
             self.configure_surface(selection, reason);
-            true
-        } else {
-            // Compare the exact finite value written to the presentation uniform.
-            let peak_changed = selection.output_peak_nits().to_bits()
-                != self.selection.output_peak_nits().to_bits();
-            self.set_selection(selection, reason);
-            if peak_changed {
-                if is_hdr_color_space(selection.candidate().color_space) {
-                    self.refresh_hdr_metadata(reason);
-                }
-                self.update_params();
-            }
-            peak_changed
+            return true;
         }
+        let previous = self.selection.output_luminance();
+        let current = selection.output_luminance();
+        self.set_selection(selection, reason);
+        // The values are validated as finite and positive, so equality is exact.
+        if current == previous {
+            return false;
+        }
+        // HDR metadata describes only the peak. A new white, such as from the
+        // Windows brightness slider, needs only new uniforms. Bits are compared
+        // because pedantic Clippy rejects comparing floats directly.
+        if current.peak_nits.to_bits() != previous.peak_nits.to_bits()
+            && is_hdr_color_space(selection.candidate().color_space)
+        {
+            self.refresh_hdr_metadata(reason);
+        }
+        self.update_params();
+        true
     }
 
     fn set_hdr_metadata_status(&mut self, status: SignalStatus, reason: &str) {
@@ -1320,7 +1327,6 @@ impl GpuState {
             (self.config.width, self.config.height),
             view_transform,
             self.diagnostics_pattern,
-            self.ui_centered,
         );
         params.tiled_image = bindings.tile_cache.should_sample(view_transform);
         params.tile_columns = bindings.tile_cache.tile_columns();
@@ -1428,7 +1434,43 @@ fn resampling_reservation(
     }
 }
 
-#[expect(clippy::cast_possible_truncation, clippy::too_many_arguments)] // GPU uniforms intentionally keep explicit f32 coordinates and rendering inputs.
+/// Describes the output for the sidebar. HDR output is always PQ, so the
+/// detail leaves it out. SDR output says why HDR is off.
+fn output_status(
+    selection: SurfaceSelection,
+    output_mode: OutputMode,
+    metadata_failed: bool,
+) -> OutputStatus {
+    if is_hdr_color_space(selection.candidate().color_space) {
+        return OutputStatus {
+            hdr: true,
+            detail: format!(
+                "{:.0} nits peak",
+                selection.output_luminance().display_peak_nits
+            ),
+            problem: metadata_failed.then(|| {
+                "HDR metadata could not be sent, so the image may look too dark".to_owned()
+            }),
+        };
+    }
+    let detail = match (output_mode, selection.display_target()) {
+        (OutputMode::Sdr, _) => "Chosen with --output sdr".to_owned(),
+        (_, Err(reason)) => {
+            // The reason continues a sentence elsewhere. Here it starts one.
+            let reason = reason.to_string();
+            reason[..1].to_uppercase() + &reason[1..]
+        }
+        // Auto mode found HDR headroom, but the GPU surface has no PQ format.
+        (_, Ok(_)) => "GPU has no HDR output format".to_owned(),
+    };
+    OutputStatus {
+        hdr: false,
+        detail,
+        problem: None,
+    }
+}
+
+#[expect(clippy::cast_possible_truncation)] // GPU uniforms intentionally keep explicit f32 coordinates.
 fn shader_parameters(
     selection: SurfaceSelection,
     rendering_options: RenderingOptions,
@@ -1437,7 +1479,6 @@ fn shader_parameters(
     viewport_dimensions: (u32, u32),
     view_transform: Option<ViewTransform>,
     diagnostics_pattern: bool,
-    ui_centered: bool,
 ) -> PresentationParams {
     let candidate = selection.candidate();
     let (image_width, image_height) = image_dimensions.unwrap_or((1, 1));
@@ -1445,9 +1486,18 @@ fn shader_parameters(
         (view.center().x as f32, view.center().y as f32)
     });
     let view_scale = view_transform.map_or(1.0, |view| view.scale() as f32);
-    let output_peak_nits = selection.output_peak_nits();
+    let OutputLuminance {
+        peak_nits: output_peak_nits,
+        white_nits,
+        ..
+    } = selection.output_luminance();
+    // The source peak is relative to the working space's reference white. The
+    // output shows that white at white_nits, so the peak scales with it to
+    // describe the pixels the tone mapper sees. At 203 nits the factor is
+    // exactly 1.
+    let white_scale = white_nits / HDR_REFERENCE_WHITE_NITS;
     let exposure = rendering_options.exposure_stops.exp2();
-    let effective_source_peak_nits = HDR_REFERENCE_WHITE_NITS.max(source_peak_nits * exposure);
+    let effective_source_peak_nits = white_nits.max(source_peak_nits * white_scale * exposure);
     PresentationParams {
         pq_output: is_hdr_color_space(candidate.color_space),
         content_mode: if image_dimensions.is_some() {
@@ -1458,10 +1508,10 @@ fn shader_parameters(
             ContentMode::EmptyState
         },
         background_mode: background_shader_mode(rendering_options.background),
-        hdr_reference_white_nits: HDR_REFERENCE_WHITE_NITS,
-        source_peak_nits,
+        presentation_white_nits: white_nits,
+        effective_source_peak_nits,
         output_peak_nits,
-        exposure_stops: rendering_options.exposure_stops,
+        exposure_scale: exposure,
         effective_source_peak_pq: pq_oetf(effective_source_peak_nits / PQ_PEAK_NITS),
         output_peak_pq: pq_oetf(output_peak_nits / PQ_PEAK_NITS),
         viewport_width: viewport_dimensions.0,
@@ -1471,7 +1521,6 @@ fn shader_parameters(
         view_center_x: center.0,
         view_center_y: center.1,
         view_scale,
-        center_ui: ui_centered,
         tiled_image: false,
         tile_size: TILE_SIZE,
         tile_columns: 0,

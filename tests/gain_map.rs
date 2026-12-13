@@ -9,6 +9,9 @@ use xl_view::decode::{
 const SIGNATURE: &[u8] = b"\0\0\0\x0cJXL \r\n\x87\n";
 /// `base_offset` and `alternate_offset` of the fixture.
 const OFFSET: f32 = 1.0 / 64.0;
+const SDR_BASE_AVAILABLE: GainMapStatus = GainMapStatus::Available {
+    base: Rendition::Sdr,
+};
 
 fn fixture_bytes(name: &str) -> Vec<u8> {
     std::fs::read(
@@ -102,6 +105,14 @@ impl Fixture {
     const FLAGS: usize = 3 + 4;
     /// Offset of the base headroom, followed by the alternate headroom.
     const HEADROOMS: usize = 3 + 5;
+    /// Offset of the three channels' parameters, five rationals each.
+    const CHANNELS: usize = Self::HEADROOMS + 16;
+
+    /// Exchanges the base and alternate headrooms of a bundle.
+    fn swap_headrooms(bundle: &mut [u8]) {
+        let (base, alternate) = bundle[Self::HEADROOMS..Self::HEADROOMS + 16].split_at_mut(8);
+        base.swap_with_slice(alternate);
+    }
 
     /// Offset of the gain map codestream within the bundle.
     fn codestream_offset(&self) -> usize {
@@ -196,6 +207,7 @@ fn hdr_rendition_reconstructs_the_hlg_pattern() {
     assert_eq!(
         hdr.gain_map,
         Some(GainMapStatus::Applied {
+            base: Rendition::Sdr,
             headroom_stops: 2.3
         })
     );
@@ -219,11 +231,112 @@ fn sdr_rendition_is_the_untouched_base_image() {
     assert!(!base.hdr_source);
 
     let sdr = decode_memory_with_rendition(&fixture.container, limits(), Rendition::Sdr).unwrap();
-    assert_eq!(sdr.gain_map, Some(GainMapStatus::Available));
+    assert_eq!(sdr.gain_map, Some(SDR_BASE_AVAILABLE));
     assert_eq!(pixels(&sdr), pixels(&base));
     assert!(!sdr.hdr_source);
     assert_eq!(sdr.source_peak, base.source_peak);
     assert_eq!(sdr.memory_cost_bytes, base.memory_cost_bytes);
+}
+
+#[test]
+fn hdr_base_images_reconstruct_their_sdr_image() {
+    let fixture = Fixture::load();
+    let sdr_base = decode_memory(&fixture.base, limits()).unwrap();
+    // Gains store log2(HDR / SDR) whichever image is the base. So with swapped
+    // headrooms the fixture's gain map turns the HLG pattern back into its SDR
+    // base image. The linear pattern describes the same light.
+    let mut bundle = fixture.bundle.clone();
+    Fixture::swap_headrooms(&mut bundle);
+    let gain_map = boxed(*b"jhgm", &bundle);
+    for name in ["test_pattern-HLG.jxl", "test_pattern-linear.jxl"] {
+        let image = fixture_bytes(name);
+        let hdr_base = decode_memory(&image, limits()).unwrap();
+        let bytes = with_trailing_box(&image, &gain_map);
+
+        let sdr = decode_memory_with_rendition(&bytes, limits(), Rendition::Sdr).unwrap();
+        let applied = GainMapStatus::Applied {
+            base: Rendition::Hdr,
+            headroom_stops: 0.0,
+        };
+        assert_eq!(sdr.gain_map, Some(applied), "{name}");
+        assert!(applied.differs_for(Rendition::Hdr) && !applied.differs_for(Rendition::Sdr));
+        let error = max_stops_between(&sdr, &sdr_base);
+        assert!(
+            error < 0.03,
+            "{name}: {error} stops from the SDR base image"
+        );
+        // Presented like the SDR base image, without an HDR claim.
+        assert!(!sdr.hdr_source, "{name}");
+        assert_eq!(sdr.source_peak, sdr_base.source_peak, "{name}");
+
+        // The HDR rendition is the untouched base image.
+        let hdr = decode_memory(&bytes, limits()).unwrap();
+        let available = GainMapStatus::Available {
+            base: Rendition::Hdr,
+        };
+        assert_eq!(hdr.gain_map, Some(available), "{name}");
+        assert!(available.differs_for(Rendition::Sdr) && !available.differs_for(Rendition::Hdr));
+        assert_eq!(pixels(&hdr), pixels(&hdr_base), "{name}");
+        assert_eq!(hdr.hdr_source, hdr_base.hdr_source, "{name}");
+        assert_eq!(hdr.source_peak, hdr_base.source_peak, "{name}");
+    }
+}
+
+#[test]
+fn pq_base_images_divide_by_a_constant_gain() {
+    // The fixture's gain map with swapped headrooms, and a constant gain of
+    // 2.3 stops without offsets in every channel. Every reconstructed pixel
+    // is then the base pixel divided by 2^2.3. A gain that is equal in all
+    // channels commutes with any color matrix, so the P3 gain color space of
+    // the XYB file keeps the result exact as well.
+    let fixture = Fixture::load();
+    let mut bundle = fixture.bundle.clone();
+    Fixture::swap_headrooms(&mut bundle);
+    let parameters: [(i32, u32); 5] = [(23, 10), (23, 10), (1, 1), (0, 1), (0, 1)];
+    for channel in bundle[Fixture::CHANNELS..Fixture::CHANNELS + 3 * 40]
+        .as_chunks_mut::<40>()
+        .0
+    {
+        for (field, (numerator, denominator)) in
+            channel.as_chunks_mut::<8>().0.iter_mut().zip(parameters)
+        {
+            field[..4].copy_from_slice(&numerator.to_be_bytes());
+            field[4..].copy_from_slice(&denominator.to_be_bytes());
+        }
+    }
+    let gain_map = boxed(*b"jhgm", &bundle);
+    let divisor = 2.3_f32.exp2();
+    for name in ["ramp-pq-1000.jxl", "hdr-vardct-PQ.jxl"] {
+        let image = fixture_bytes(name);
+        let hdr_base = decode_memory(&image, limits()).unwrap();
+        let bytes = with_trailing_box(&image, &gain_map);
+        let sdr = decode_memory_with_rendition(&bytes, limits(), Rendition::Sdr).unwrap();
+        assert!(
+            matches!(
+                sdr.gain_map,
+                Some(GainMapStatus::Applied {
+                    base: Rendition::Hdr,
+                    ..
+                })
+            ),
+            "{name}: {:?}",
+            sdr.gain_map
+        );
+        for (actual, base) in pixels(&sdr)
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(pixels(&hdr_base).as_chunks::<4>().0)
+        {
+            for (actual, base) in actual[..3].iter().zip(&base[..3]) {
+                let expected = base / divisor;
+                assert!(
+                    (actual - expected).abs() <= expected.abs() * 1e-4 + 1e-6,
+                    "{name}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -291,13 +404,9 @@ fn unusable_gain_map_metadata_falls_back_to_the_base_image() {
             GainMapSkipReason::Unsupported,
         ),
         (
-            "HDR base image",
-            edited(&|bundle| {
-                let (base, alternate) =
-                    bundle[Fixture::HEADROOMS..Fixture::HEADROOMS + 16].split_at_mut(8);
-                base.swap_with_slice(alternate);
-            }),
-            GainMapSkipReason::HdrBase,
+            "SDR base image with the higher headroom",
+            edited(&|bundle| Fixture::swap_headrooms(bundle)),
+            GainMapSkipReason::Unsupported,
         ),
         (
             "equal headrooms",
@@ -397,7 +506,7 @@ fn a_cut_off_gain_map_image_is_found_when_it_is_decoded() {
 
     // The SDR rendition reads only the gain map's header, which is intact.
     let sdr = decode_memory_with_rendition(&bytes, limits(), Rendition::Sdr).unwrap();
-    assert_eq!(sdr.gain_map, Some(GainMapStatus::Available));
+    assert_eq!(sdr.gain_map, Some(SDR_BASE_AVAILABLE));
     assert_eq!(pixels(&sdr), pixels(&base));
 
     // The HDR rendition falls back, and its status asks for no further decode.
@@ -424,8 +533,8 @@ fn broken_container_framing_still_fails_the_decode() {
 fn unsupported_base_images_keep_their_own_pixels() {
     let gain_map = boxed(*b"jhgm", &Fixture::load().bundle);
     for (name, reason) in [
-        ("test_pattern-PQ.jxl", GainMapSkipReason::HdrBase),
-        ("test_pattern-HLG.jxl", GainMapSkipReason::HdrBase),
+        ("test_pattern-PQ.jxl", GainMapSkipReason::Unsupported),
+        ("test_pattern-HLG.jxl", GainMapSkipReason::Unsupported),
         ("linear-bt2020.jxl", GainMapSkipReason::Unsupported),
         ("oriented.jxl", GainMapSkipReason::Unsupported),
         ("grayscale.jxl", GainMapSkipReason::UnsupportedProfile),
@@ -482,10 +591,12 @@ fn assert_gains_applied_in_srgb(actual: &DecodedImage, base: &DecodedImage, case
     let mut checked = 0;
     let mut differs_from_bt2020_gains = false;
     for (((actual, base), hdr), sdr) in pixels(actual)
-        .chunks_exact(4)
-        .zip(pixels(base).chunks_exact(4))
-        .zip(pixels(&hdr).chunks_exact(4))
-        .zip(pixels(&sdr).chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(pixels(base).as_chunks::<4>().0)
+        .zip(pixels(&hdr).as_chunks::<4>().0)
+        .zip(pixels(&sdr).as_chunks::<4>().0)
         .step_by(37)
     {
         let gain: [f32; 3] =

@@ -3,7 +3,7 @@ use std::sync::OnceLock;
 use resvg::{tiny_skia, usvg};
 use winit::icon::{Icon, RgbaIcon};
 
-const ICON_SVG_BYTES: &[u8] = include_bytes!("../assets/icons/io.github.andrinbr.xl_view.svg");
+const ICON_SVG_BYTES: &[u8] = include_bytes!("../assets/icons/io.github.andrinbr.xl-view.svg");
 const WINDOW_ICON_SIZE: u32 = 128;
 
 pub(crate) fn window_icon() -> Icon {
@@ -34,8 +34,12 @@ pub(crate) fn rasterize(size: u32) -> Vec<u8> {
 fn icon_tree() -> &'static usvg::Tree {
     static TREE: OnceLock<usvg::Tree> = OnceLock::new();
     TREE.get_or_init(|| {
-        usvg::Tree::from_data(ICON_SVG_BYTES, &usvg::Options::default())
-            .expect("the packaged xl-view icon must remain valid SVG")
+        usvg::Tree::from_data(
+            ICON_SVG_BYTES,
+            &usvg::Options::default(),
+            &usvg::Resolvers::default(),
+        )
+        .expect("the packaged xl-view icon must remain valid SVG")
     })
 }
 
@@ -48,12 +52,9 @@ mod tests {
         let pixels = rasterize(64);
 
         assert_eq!(pixels.len(), 64 * 64 * 4);
-        assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] == 0));
-        assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] == 255));
-        assert!(
-            pixels
-                .chunks_exact(4)
-                .any(|pixel| pixel[3] > 0 && pixel[3] < 255)
-        );
+        let (pixels, _) = pixels.as_chunks::<4>();
+        assert!(pixels.iter().any(|pixel| pixel[3] == 0));
+        assert!(pixels.iter().any(|pixel| pixel[3] == 255));
+        assert!(pixels.iter().any(|pixel| pixel[3] > 0 && pixel[3] < 255));
     }
 }

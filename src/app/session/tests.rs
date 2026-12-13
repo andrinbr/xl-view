@@ -4,6 +4,7 @@ use std::time::SystemTime;
 
 use super::*;
 use crate::test_utils::fixture_path;
+use crate::ui::NoticeLevel;
 use xl_view::decode::{DecodeLimits, decode_file};
 
 fn permission_denied() -> FolderReadError {
@@ -206,10 +207,11 @@ fn current_demand_failure_clears_pending_state_and_reports_the_error() {
 
     assert!(matches!(effect, DecodeEffect::StatusChanged));
     assert!(session.pending_open.is_none());
-    assert!(
-        session
-            .status_message()
-            .is_some_and(|message| message.contains("Failed to open"))
+    // The title no longer says that the image is opening.
+    assert_eq!(session.status_message(), None);
+    assert_eq!(
+        error_notice(&mut session).as_deref(),
+        Some("Failed to open ramp-pq-1000.jxl: decoding was canceled")
     );
 }
 
@@ -224,12 +226,16 @@ fn invalid_source_path_reports_status_without_queueing_decode() {
         SelectionEffect::StatusChanged
     ));
     assert!(session.pending_open.is_none());
-    assert!(
+    assert_eq!(
+        error_notice(&mut session).as_deref(),
+        Some("Failed to open missing.jxl: not found")
+    );
+    assert_eq!(
         queue_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .demands
-            .is_empty()
+            .demands,
+        []
     );
 }
 
@@ -260,6 +266,7 @@ fn stale_demand_failure_does_not_disturb_the_current_selection() {
 
     assert!(matches!(effect, DecodeEffect::None));
     assert_eq!(session.status_message, status);
+    assert_eq!(session.take_notice(), None);
     assert!(
         session
             .pending_open
@@ -341,12 +348,12 @@ fn stale_neighbor_lookup_cannot_queue_prefetch_work() {
             .as_ref()
             .is_some_and(|plan| plan.remaining.is_empty())
     );
-    assert!(
+    assert_eq!(
         queue_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prefetches
-            .is_empty()
+            .prefetches,
+        []
     );
 }
 
@@ -362,7 +369,7 @@ fn neighbor_lookup_start_failure_clears_the_current_plan() {
 #[test]
 fn neighbor_lookup_failure_is_silent_and_clears_the_current_plan() {
     let (mut session, request, queue_state) = session_with_pending_neighbor_lookup();
-    session.set_status_message("ready");
+    session.status_message = Some("ready".to_owned());
 
     session.handle_neighbor_paths(
         request.generation,
@@ -372,12 +379,13 @@ fn neighbor_lookup_failure_is_silent_and_clears_the_current_plan() {
 
     assert!(session.prefetch_plan.is_none());
     assert_eq!(session.status_message(), Some("ready"));
-    assert!(
+    assert_eq!(session.take_notice(), None);
+    assert_eq!(
         queue_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .prefetches
-            .is_empty()
+            .prefetches,
+        []
     );
 }
 
@@ -608,7 +616,7 @@ fn a_failed_swap_lets_the_waiting_plan_look_up_its_neighbors() {
 #[test]
 fn prefetch_failure_is_silent_and_queues_the_second_neighbor() {
     let (mut session, queue_state, _, preferred, secondary) = session_with_queued_neighbors();
-    session.set_status_message("ready");
+    session.status_message = Some("ready".to_owned());
     let first = queue_state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -631,6 +639,7 @@ fn prefetch_failure_is_silent_and_queues_the_second_neighbor() {
     ));
 
     assert_eq!(session.status_message(), Some("ready"));
+    assert_eq!(session.take_notice(), None);
     let state = queue_state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -728,12 +737,12 @@ fn cached_selection_installs_shared_image_data() {
     };
     assert!(Arc::ptr_eq(install.image(), &image));
     assert!(session.loaded_image().is_none());
-    assert!(
+    assert_eq!(
         queue_state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .demands
-            .is_empty()
+            .demands,
+        []
     );
 
     session.commit_install(install, true);
@@ -794,8 +803,8 @@ fn navigation_results_ignore_stale_work_and_report_end_or_failure() {
     let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
     assert!(session.begin_navigation(FolderDirection::Next).is_none());
     assert_eq!(
-        session.status_message(),
-        Some("Open an image before navigating its folder")
+        session.take_notice(),
+        Some(Notice::info("Open an image first"))
     );
 
     session.current_path = Some(path.clone());
@@ -834,9 +843,11 @@ fn navigation_results_ignore_stale_work_and_report_end_or_failure() {
         ),
         NavigationEffect::StatusChanged
     ));
+    // The search is over, so the title no longer shows it.
+    assert_eq!(session.status_message(), None);
     assert_eq!(
-        session.status_message(),
-        Some("No previous image in this folder")
+        session.take_notice(),
+        Some(Notice::info("No previous image in this folder"))
     );
 
     let request = session.begin_navigation(FolderDirection::Next).unwrap();
@@ -849,9 +860,10 @@ fn navigation_results_ignore_stale_work_and_report_end_or_failure() {
         ),
         NavigationEffect::StatusChanged
     ));
+    assert_eq!(session.status_message(), None);
     assert_eq!(
-        session.status_message(),
-        Some("Failed to inspect the image folder: failed to read /photos: permission denied")
+        error_notice(&mut session).as_deref(),
+        Some("Failed to inspect the image folder: permission denied")
     );
 }
 
@@ -867,11 +879,13 @@ fn navigation_start_failure_only_updates_the_matching_request() {
 
     session.navigation_start_failed(&stale, &"stale thread failure");
     assert_eq!(session.status_message, current_status);
+    assert_eq!(session.take_notice(), None);
 
     session.navigation_start_failed(&current, &"thread unavailable");
+    assert_eq!(session.status_message(), None);
     assert_eq!(
-        session.status_message(),
-        Some("Failed to inspect the image folder: thread unavailable")
+        error_notice(&mut session).as_deref(),
+        Some("Failed to inspect the image folder")
     );
 }
 
@@ -888,12 +902,11 @@ fn rejected_install_reports_the_gpu_error() {
         panic!("the cached image should be ready to install");
     };
 
-    session.reject_install(&install, &"GPU allocation failed");
+    session.reject_install(&install);
 
-    assert!(
-        session
-            .status_message()
-            .is_some_and(|message| message.contains("GPU allocation failed"))
+    assert_eq!(
+        error_notice(&mut session).as_deref(),
+        Some("Failed to display ramp-pq-1000.jxl")
     );
     assert!(matches!(
         &session.current_image_presentation,
@@ -1136,6 +1149,10 @@ fn a_failed_swap_keeps_the_image_and_waits_for_the_next_display_change() {
 
     assert!(session.has_loaded_image());
     assert!(session.status_message().is_none());
+    assert_eq!(
+        error_notice(&mut session).as_deref(),
+        Some("Failed to update test_pattern-gain-map.jxl for this display")
+    );
     assert!(session.pending_open.is_none());
     // No retry on the following redraws.
     assert!(!sync_queues_swap(
@@ -1152,6 +1169,35 @@ fn a_failed_swap_keeps_the_image_and_waits_for_the_next_display_change() {
     ));
     assert!(sync_queues_swap(&mut session, &queue_state, Rendition::Hdr));
     assert_eq!(demand_count(&queue_state), 3);
+}
+
+#[test]
+fn a_rejected_swap_install_keeps_the_image_and_waits_for_the_next_display_change() {
+    let (path, _, sdr) = gain_map_fixture(Rendition::Sdr);
+    let (_, _, hdr) = gain_map_fixture(Rendition::Hdr);
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let queue_state = Arc::clone(&queue.state);
+    let mut session = ImageSession::with_decode_queue(256 * 1024 * 1024, queue);
+    show(&mut session, &queue_state, &path, &sdr);
+    assert!(sync_queues_swap(&mut session, &queue_state, Rendition::Hdr));
+    let DecodeEffect::Install(install) = complete_demand(&mut session, &queue_state, Ok(hdr))
+    else {
+        panic!("the swap should be ready to install");
+    };
+
+    session.reject_install(&install);
+
+    assert_eq!(
+        error_notice(&mut session).as_deref(),
+        Some("Failed to update test_pattern-gain-map.jxl for this display")
+    );
+    assert!(session.has_loaded_image());
+    // No retry on the following redraws.
+    assert!(!sync_queues_swap(
+        &mut session,
+        &queue_state,
+        Rendition::Hdr
+    ));
 }
 
 #[test]
@@ -1232,4 +1278,12 @@ fn cached_images_of_the_other_rendition_are_dropped_and_decoded_again() {
         result: Ok(sdr),
     });
     assert!(!session.decoded_cache.contains(&key));
+}
+
+/// The text of the error notice waiting for the UI.
+fn error_notice(session: &mut ImageSession) -> Option<String> {
+    session
+        .take_notice()
+        .filter(|notice| notice.level == NoticeLevel::Error)
+        .map(|notice| notice.text)
 }

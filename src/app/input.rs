@@ -29,6 +29,7 @@ pub(super) fn keyboard_action(
         PhysicalKey::Code(KeyCode::KeyR) => Some(KeyboardAction::ResetViewAndExposure),
         PhysicalKey::Code(KeyCode::KeyB) => Some(KeyboardAction::CycleBackground),
         PhysicalKey::Code(KeyCode::KeyI) => Some(KeyboardAction::ToggleMetadata),
+        PhysicalKey::Code(KeyCode::KeyT) => Some(KeyboardAction::CycleToolbar),
         PhysicalKey::Code(KeyCode::F11 | KeyCode::Enter) => Some(KeyboardAction::ToggleFullscreen),
         PhysicalKey::Code(KeyCode::Escape) if fullscreen == FullscreenState::Fullscreen => {
             Some(KeyboardAction::LeaveFullscreen)
@@ -144,6 +145,7 @@ pub(super) enum KeyboardAction {
     ResetViewAndExposure,
     CycleBackground,
     ToggleMetadata,
+    CycleToolbar,
     ToggleFullscreen,
     LeaveFullscreen,
     PanLeft,
@@ -198,6 +200,7 @@ mod tests {
             (KeyCode::KeyR, KeyboardAction::ResetViewAndExposure),
             (KeyCode::KeyB, KeyboardAction::CycleBackground),
             (KeyCode::KeyI, KeyboardAction::ToggleMetadata),
+            (KeyCode::KeyT, KeyboardAction::CycleToolbar),
             (KeyCode::F11, KeyboardAction::ToggleFullscreen),
             (KeyCode::Enter, KeyboardAction::ToggleFullscreen),
             (KeyCode::KeyA, KeyboardAction::PanLeft),

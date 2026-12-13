@@ -2,14 +2,12 @@
 # fields such as the version in sync with Cargo.toml.
 name = "xl-view"
 product-name = "XL-View"
-version = "0.5.0"
-# Apple bundle identifiers cannot contain underscores, so macOS intentionally
-# uses a hyphen where the Linux and Windows application ID uses an underscore.
+version = "0.6.0"
 identifier = "io.github.andrinbr.xl-view"
 description = "A minimalist HDR image viewer optimized for large images"
 authors = ["Andrin Brunner"]
 copyright = "Copyright 2026 Andrin Brunner and contributors"
-icons = ["../../assets/icons/io.github.andrinbr.xl_view.icns"]
+icons = ["../../assets/icons/io.github.andrinbr.xl-view.icns"]
 formats = ["dmg"]
 
 binaries = [
@@ -20,11 +18,10 @@ file-associations = [
     { extensions = ["jxl"], name = "JPEG XL image", role = "viewer" },
 ]
 
-# `license-file` is also intentionally omitted because cargo-packager maps it to
+# `license-file` is intentionally omitted because cargo-packager maps it to
 # a click-through DMG EULA. The license files are bundled as resources instead.
 resources = [
     { src = "../../LICENSE", target = "licenses/LICENSE" },
     { src = "../../COPYRIGHT", target = "licenses/COPYRIGHT" },
     { src = "../../docs/legal/THIRD-PARTY-LICENSES.html", target = "licenses/THIRD-PARTY-LICENSES.html" },
-    { src = "../../assets/fonts/AdwaitaSans-LICENSE.txt", target = "licenses/AdwaitaSans-LICENSE.txt" },
 ]
