@@ -4,7 +4,7 @@ use crate::test_utils::fixture_path;
 use wgpu::{SurfaceColorSpace, TextureFormat};
 use xl_view::color::{
     HDR_REFERENCE_WHITE_NITS, OutputEncoding, OutputPeak, OutputTransform, SourceIntensityTarget,
-    composite_linear, srgb_eotf,
+    composite_linear, srgb_eotf, srgb_oetf,
 };
 use xl_view::decode::{DecodeLimits, decode_file};
 
@@ -133,32 +133,30 @@ fn hdr_metadata_describes_only_the_mapped_pq_output_peak() {
 
 #[test]
 fn unavailable_native_backend_has_a_distinct_category_and_guidance() {
-    let backend = super::super::native_backend_order()[0];
-    let error = GpuInitializationError::backend_unavailable(
-        backend.unavailable_message(),
-        wgpu::RequestAdapterError::EnvNotSet,
-    );
+    let error = GpuInitializationError::BackendUnavailable(wgpu::RequestAdapterError::EnvNotSet);
 
     assert_eq!(error.category(), "gpu_backend_unavailable");
-    assert!(error.to_string().starts_with(backend.unavailable_message()));
+    assert!(
+        error
+            .to_string()
+            .starts_with(super::super::BACKEND_UNAVAILABLE_MESSAGE)
+    );
 
     let output_error = GpuInitializationError::from(SurfaceOutputError::SrgbSurfaceUnavailable);
     assert_eq!(output_error.category(), "gpu_output_unavailable");
 }
 
 #[test]
-fn final_output_spaces_select_their_explicit_shader_transform() {
-    for (color_space, format, expected_pq_output, peak_nits) in [
+fn output_spaces_keep_the_working_white_and_source_peak() {
+    for (color_space, format, peak_nits) in [
         (
             SurfaceColorSpace::Srgb,
             TextureFormat::Bgra8UnormSrgb,
-            false,
             HDR_REFERENCE_WHITE_NITS,
         ),
         (
             SurfaceColorSpace::Bt2100Pq,
             TextureFormat::Rgb10a2Unorm,
-            true,
             600.0,
         ),
     ] {
@@ -177,7 +175,6 @@ fn final_output_spaces_select_their_explicit_shader_transform() {
             None,
             true,
         );
-        assert_eq!(parameters.pq_output, expected_pq_output);
         assert_eq!(
             parameters.presentation_white_nits.to_bits(),
             HDR_REFERENCE_WHITE_NITS.to_bits()
@@ -488,7 +485,6 @@ fn tiled_shader_matches_continuous_sampling_across_boundaries() {
     const VIEWPORT_HEIGHT: u32 = 2;
 
     let (device, queue) = request_native_test_gpu(
-        crate::gpu::native_backends(),
         wgpu::Features::empty(),
         "tile-boundary test requires a native GPU adapter",
     );
@@ -571,7 +567,6 @@ fn a_fragment_on_the_far_image_edge_shows_the_background() {
     const EDGE_PIXEL: usize = 640;
 
     let (device, queue) = request_native_test_gpu(
-        crate::gpu::native_backends(),
         wgpu::Features::empty(),
         "image-edge test requires a native GPU adapter",
     );
@@ -633,7 +628,6 @@ fn one_to_one_copies_image_pixels_exactly() {
     const TOLERANCE: f32 = 2.0 / 255.0;
 
     let (device, queue) = request_native_test_gpu(
-        crate::gpu::native_backends(),
         wgpu::Features::empty(),
         "1:1 sampling test requires a native GPU adapter",
     );
@@ -728,14 +722,48 @@ struct OffscreenOutputCase {
     format: TextureFormat,
     encoding: OutputEncoding,
     peak_nits: f32,
+    /// Allowed error in the target's code values, where the GPU rounds.
     tolerance: f64,
+}
+
+impl OffscreenOutputCase {
+    /// The GPU may store either code next to the exact value, and near white
+    /// one sRGB code spans more than 2/255 of linear light. So pixels are
+    /// compared in code values, not in the decoded readback. Rounding undoes
+    /// the f32 readback error, so a GPU code is exact again.
+    fn assert_pixel(self, context: &str, actual: &[f32; 4], expected: [f64; 4]) {
+        assert_rgba_close(
+            &format!("{context}, in codes"),
+            self.codes(actual.map(f64::from)).map(f64::round),
+            self.codes(expected),
+            self.tolerance,
+        );
+    }
+
+    /// Maps a pixel to code values, clamped like a UNORM store. The 2-bit
+    /// alpha of a 10-bit target is scaled like its color channels.
+    fn codes(self, rgba: [f64; 4]) -> [f64; 4] {
+        let unorm = |value: f64| value.clamp(0.0, 1.0);
+        match self.format {
+            TextureFormat::Rgba8UnormSrgb => {
+                let [red, green, blue, alpha] = rgba.map(unorm);
+                [
+                    srgb_oetf(red) * 255.0,
+                    srgb_oetf(green) * 255.0,
+                    srgb_oetf(blue) * 255.0,
+                    alpha * 255.0,
+                ]
+            }
+            TextureFormat::Rgb10a2Unorm => rgba.map(|value| unorm(value) * 1_023.0),
+            _ => unreachable!("offscreen test used unsupported target format"),
+        }
+    }
 }
 
 impl OffscreenTestGpu {
     fn new() -> Self {
         // Production image state clears tile textures, as the real device allows.
         let (device, queue) = request_native_test_gpu(
-            crate::gpu::native_backends(),
             wgpu::Features::CLEAR_TEXTURE,
             "offscreen color test requires a native GPU adapter",
         );
@@ -878,7 +906,7 @@ fn assert_tiled_sampling_matches_canonical(gpu: &OffscreenTestGpu) {
     for (index, (reference, tiled)) in reference.iter().zip(&tiled).enumerate() {
         assert_rgba_close(
             &format!("tiled shader pixel {index}"),
-            tiled,
+            tiled.map(f64::from),
             reference.map(f64::from),
             1.0e-3,
         );
@@ -892,14 +920,14 @@ fn assert_output_transforms_match_reference(gpu: &OffscreenTestGpu, fixture: &[f
             format: TextureFormat::Rgb10a2Unorm,
             encoding: OutputEncoding::Pq,
             peak_nits: 600.0,
-            tolerance: 2.0 / 1_023.0,
+            tolerance: 2.0,
         },
         OffscreenOutputCase {
             color_space: SurfaceColorSpace::Srgb,
             format: TextureFormat::Rgba8UnormSrgb,
             encoding: OutputEncoding::SdrSrgbHardware,
             peak_nits: HDR_REFERENCE_WHITE_NITS,
-            tolerance: 2.0 / 255.0,
+            tolerance: 2.0,
         },
     ];
 
@@ -918,11 +946,10 @@ fn assert_output_transforms_match_reference(gpu: &OffscreenTestGpu, fixture: &[f
         let reference = output_reference(case, 1_000.0);
         for (index, nits) in PATCH_NITS.map(f64::from).into_iter().enumerate() {
             let working = nits / f64::from(HDR_REFERENCE_WHITE_NITS);
-            assert_rgba_close(
+            case.assert_pixel(
                 &format!("{:?} patch {nits}", case.color_space),
                 &actual[index],
                 reference.transform([working, working, working, 1.0]),
-                case.tolerance,
             );
         }
     }
@@ -935,14 +962,14 @@ fn assert_exposure_matches_reference(gpu: &OffscreenTestGpu, fixture: &[f32]) {
             format: TextureFormat::Rgb10a2Unorm,
             encoding: OutputEncoding::Pq,
             peak_nits: HDR_REFERENCE_WHITE_NITS,
-            tolerance: 2.0 / 1_023.0,
+            tolerance: 2.0,
         },
         OffscreenOutputCase {
             color_space: SurfaceColorSpace::Srgb,
             format: TextureFormat::Rgba8UnormSrgb,
             encoding: OutputEncoding::SdrSrgbHardware,
             peak_nits: HDR_REFERENCE_WHITE_NITS,
-            tolerance: 2.0 / 255.0,
+            tolerance: 2.0,
         },
     ];
     for case in cases {
@@ -968,15 +995,13 @@ fn assert_exposure_matches_reference(gpu: &OffscreenTestGpu, fixture: &[f32]) {
             };
             for (index, nits) in PATCH_NITS.map(f64::from).into_iter().enumerate() {
                 let working = nits / f64::from(HDR_REFERENCE_WHITE_NITS);
-                assert_rgba_close(
+                case.assert_pixel(
                     &format!(
                         "{:?} source peak {source_peak_nits} exposure {exposure_stops:+.1}, patch {nits}",
                         case.color_space
                     ),
                     &actual[index],
-                    reference.transform([working, working, working, 1.0]),
-                    case.tolerance,
-                );
+                    reference.transform([working, working, working, 1.0]));
             }
         }
     }
@@ -1010,14 +1035,14 @@ fn assert_hdr_color_mapping_matches_reference(gpu: &OffscreenTestGpu) {
             format: TextureFormat::Rgb10a2Unorm,
             encoding: OutputEncoding::Pq,
             peak_nits: 600.0,
-            tolerance: 2.0 / 1_023.0,
+            tolerance: 2.0,
         },
         OffscreenOutputCase {
             color_space: SurfaceColorSpace::Srgb,
             format: TextureFormat::Rgba8UnormSrgb,
             encoding: OutputEncoding::SdrSrgbHardware,
             peak_nits: HDR_REFERENCE_WHITE_NITS,
-            tolerance: 2.0 / 255.0,
+            tolerance: 2.0,
         },
     ] {
         // At the display peak the curve is off, and brighter colors still clip.
@@ -1036,14 +1061,13 @@ fn assert_hdr_color_mapping_matches_reference(gpu: &OffscreenTestGpu) {
             let reference = output_reference(case, source_peak_nits);
             for (index, rgb) in colors_nits.into_iter().enumerate() {
                 let working = rgb.map(|channel| f64::from(channel / HDR_REFERENCE_WHITE_NITS));
-                assert_rgba_close(
+                case.assert_pixel(
                     &format!(
                         "{:?} source peak {source_peak_nits}, HDR color {index}",
                         case.color_space
                     ),
                     &actual[index],
                     reference.transform([working[0], working[1], working[2], 1.0]),
-                    case.tolerance,
                 );
             }
         }
@@ -1070,23 +1094,20 @@ fn assert_alpha_compositing_matches_reference(gpu: &OffscreenTestGpu) {
         tiled_resources: None,
         blur_panels: &[],
     });
-    let reference = output_reference(
-        OffscreenOutputCase {
-            color_space: SurfaceColorSpace::Srgb,
-            format: TextureFormat::Rgba8UnormSrgb,
-            encoding: OutputEncoding::SdrSrgbHardware,
-            peak_nits: HDR_REFERENCE_WHITE_NITS,
-            tolerance: 2.0 / 255.0,
-        },
-        1_000.0,
-    );
+    let case = OffscreenOutputCase {
+        color_space: SurfaceColorSpace::Srgb,
+        format: TextureFormat::Rgba8UnormSrgb,
+        encoding: OutputEncoding::SdrSrgbHardware,
+        peak_nits: HDR_REFERENCE_WHITE_NITS,
+        tolerance: 2.0,
+    };
+    let reference = output_reference(case, 1_000.0);
     for (x, alpha) in [0.0, 0.5, 1.0].into_iter().enumerate() {
         let composite = composite_linear([1.0, 0.0, 0.0, alpha], [0.18; 3]);
-        assert_rgba_close(
+        case.assert_pixel(
             &format!("alpha {alpha}"),
             &actual[x],
             reference.transform([composite[0], composite[1], composite[2], 1.0]),
-            2.0 / 255.0,
         );
     }
 }
@@ -1108,7 +1129,7 @@ fn assert_exposure_leaves_the_background_unexposed(gpu: &OffscreenTestGpu) {
         format: TextureFormat::Rgba8UnormSrgb,
         encoding: OutputEncoding::SdrSrgbHardware,
         peak_nits: HDR_REFERENCE_WHITE_NITS,
-        tolerance: 2.0 / 255.0,
+        tolerance: 2.0,
     };
     let actual = gpu.render_with_exposure(
         OffscreenRenderRequest {
@@ -1133,11 +1154,10 @@ fn assert_exposure_leaves_the_background_unexposed(gpu: &OffscreenTestGpu) {
     let background = BACKGROUND / f64::from(EXPOSURE_STOPS).exp2();
     for (x, alpha) in [0.0, 0.5, 1.0].into_iter().enumerate() {
         let composite = composite_linear([1.0, 0.0, 0.0, alpha], [background; 3]);
-        assert_rgba_close(
+        case.assert_pixel(
             &format!("alpha {alpha} at {EXPOSURE_STOPS:+} stops over middle gray"),
             &actual[x],
             reference.transform([composite[0], composite[1], composite[2], 1.0]),
-            case.tolerance,
         );
     }
 }
@@ -1152,7 +1172,7 @@ fn assert_transparent_pixels_use_background(gpu: &OffscreenTestGpu) {
         format: TextureFormat::Rgba8UnormSrgb,
         encoding: OutputEncoding::SdrSrgbHardware,
         peak_nits: HDR_REFERENCE_WHITE_NITS,
-        tolerance: 2.0 / 255.0,
+        tolerance: 2.0,
     };
     let reference = output_reference(case, 1_000.0);
     for (background, level) in [
@@ -1172,11 +1192,10 @@ fn assert_transparent_pixels_use_background(gpu: &OffscreenTestGpu) {
             tiled_resources: None,
             blur_panels: &[],
         });
-        assert_rgba_close(
+        case.assert_pixel(
             &format!("{background:?} background"),
             &actual[0],
             reference.transform([level, level, level, 1.0]),
-            case.tolerance,
         );
     }
 }
@@ -1188,7 +1207,7 @@ fn assert_ui_composition_matches_reference(gpu: &OffscreenTestGpu, fixture: &[f3
             format: TextureFormat::Rgb10a2Unorm,
             encoding: OutputEncoding::Pq,
             peak_nits: 600.0,
-            tolerance: 2.0 / 1_023.0,
+            tolerance: 2.0,
         },
         // A macOS PQ target can lie below reference white. UI white then
         // sits at the output peak, like the white of an SDR image.
@@ -1197,14 +1216,14 @@ fn assert_ui_composition_matches_reference(gpu: &OffscreenTestGpu, fixture: &[f3
             format: TextureFormat::Rgb10a2Unorm,
             encoding: OutputEncoding::Pq,
             peak_nits: 100.0,
-            tolerance: 2.0 / 1_023.0,
+            tolerance: 2.0,
         },
         OffscreenOutputCase {
             color_space: SurfaceColorSpace::Srgb,
             format: TextureFormat::Rgba8UnormSrgb,
             encoding: OutputEncoding::SdrSrgbHardware,
             peak_nits: HDR_REFERENCE_WHITE_NITS,
-            tolerance: 1.0 / 255.0,
+            tolerance: 1.0,
         },
     ];
 
@@ -1221,11 +1240,10 @@ fn assert_ui_composition_matches_reference(gpu: &OffscreenTestGpu, fixture: &[f3
             blur_panels: &[],
         });
         let expected = output_reference(case, HDR_REFERENCE_WHITE_NITS).transform([1.0; 4]);
-        assert_rgba_close(
+        case.assert_pixel(
             &format!("{:?} UI pixel", case.color_space),
             &actual[0],
             expected,
-            case.tolerance,
         );
     }
 }
@@ -1241,14 +1259,14 @@ fn assert_translucent_ui_blends_in_linear_light(gpu: &OffscreenTestGpu) {
             format: TextureFormat::Rgb10a2Unorm,
             encoding: OutputEncoding::Pq,
             peak_nits: 600.0,
-            tolerance: 2.0 / 1_023.0,
+            tolerance: 2.0,
         },
         OffscreenOutputCase {
             color_space: SurfaceColorSpace::Srgb,
             format: TextureFormat::Rgba8UnormSrgb,
             encoding: OutputEncoding::SdrSrgbHardware,
             peak_nits: HDR_REFERENCE_WHITE_NITS,
-            tolerance: 1.0 / 255.0,
+            tolerance: 1.0,
         },
     ];
     for case in cases {
@@ -1266,11 +1284,10 @@ fn assert_translucent_ui_blends_in_linear_light(gpu: &OffscreenTestGpu) {
         let half = 128.0 / 255.0;
         let expected =
             output_reference(case, HDR_REFERENCE_WHITE_NITS).transform([half, half, half, 1.0]);
-        assert_rgba_close(
+        case.assert_pixel(
             &format!("{:?} half transparent UI", case.color_space),
             &actual[0],
             expected,
-            case.tolerance,
         );
     }
 }
@@ -1283,14 +1300,14 @@ fn assert_sdr_white_matches_reference(gpu: &OffscreenTestGpu) {
             format: TextureFormat::Rgb10a2Unorm,
             encoding: OutputEncoding::Pq,
             peak_nits: 600.0,
-            tolerance: 2.0 / 1_023.0,
+            tolerance: 2.0,
         },
         OffscreenOutputCase {
             color_space: SurfaceColorSpace::Srgb,
             format: TextureFormat::Rgba8UnormSrgb,
             encoding: OutputEncoding::SdrSrgbHardware,
             peak_nits: HDR_REFERENCE_WHITE_NITS,
-            tolerance: 1.0 / 255.0,
+            tolerance: 1.0,
         },
     ];
 
@@ -1307,11 +1324,10 @@ fn assert_sdr_white_matches_reference(gpu: &OffscreenTestGpu) {
             blur_panels: &[],
         });
         let reference = output_reference(case, HDR_REFERENCE_WHITE_NITS);
-        assert_rgba_close(
+        case.assert_pixel(
             &format!("{:?} SDR white", case.color_space),
             &actual[0],
             reference.transform([1.0; 4]),
-            case.tolerance,
         );
     }
 }
@@ -1334,7 +1350,7 @@ fn assert_presentation_white_matches_reference(gpu: &OffscreenTestGpu, fixture: 
             format: TextureFormat::Rgb10a2Unorm,
             encoding: OutputEncoding::Pq,
             peak_nits,
-            tolerance: 2.0 / 1_023.0,
+            tolerance: 2.0,
         };
         let request = OffscreenRenderRequest {
             color_space: case.color_space,
@@ -1357,11 +1373,10 @@ fn assert_presentation_white_matches_reference(gpu: &OffscreenTestGpu, fixture: 
         };
         for (index, nits) in PATCH_NITS.map(f64::from).into_iter().enumerate() {
             let working = nits / f64::from(HDR_REFERENCE_WHITE_NITS);
-            assert_rgba_close(
+            case.assert_pixel(
                 &format!("{context}, patch {nits}"),
                 &image[index],
                 reference.transform([working, working, working, 1.0]),
-                case.tolerance,
             );
         }
 
@@ -1378,11 +1393,10 @@ fn assert_presentation_white_matches_reference(gpu: &OffscreenTestGpu, fixture: 
             presentation_white_nits: f64::from(white_nits),
             ..output_reference(case, HDR_REFERENCE_WHITE_NITS)
         };
-        assert_rgba_close(
+        case.assert_pixel(
             &format!("{context}, UI pixel"),
             &ui[0],
             ui_white.transform([1.0; 4]),
-            case.tolerance,
         );
     }
 }
@@ -1404,7 +1418,7 @@ fn assert_sdr_chromatic_fallback_matches_reference(gpu: &OffscreenTestGpu) {
         format: TextureFormat::Rgba8UnormSrgb,
         encoding: OutputEncoding::SdrSrgbHardware,
         peak_nits: HDR_REFERENCE_WHITE_NITS,
-        tolerance: 1.0 / 255.0,
+        tolerance: 1.0,
     };
     let actual = gpu.render(OffscreenRenderRequest {
         color_space: case.color_space,
@@ -1418,11 +1432,10 @@ fn assert_sdr_chromatic_fallback_matches_reference(gpu: &OffscreenTestGpu) {
         blur_panels: &[],
     });
     let reference = output_reference(case, HDR_REFERENCE_WHITE_NITS);
-    assert_rgba_close(
+    case.assert_pixel(
         "SDR chromatic fallback",
         &actual[0],
         reference.transform(working.map(f64::from)),
-        case.tolerance,
     );
 }
 
@@ -1437,18 +1450,16 @@ fn assert_negative_pixels_match_reference(gpu: &OffscreenTestGpu) {
         [1.0, 1.0, 1.0, 1.0],
     ];
     let fixture: Vec<f32> = patches.iter().flatten().copied().cycle().take(56).collect();
-    for (color_space, format, encoding, tolerance) in [
+    for (color_space, format, encoding) in [
         (
             SurfaceColorSpace::Srgb,
             TextureFormat::Rgba8UnormSrgb,
             OutputEncoding::SdrSrgbHardware,
-            2.0 / 255.0,
         ),
         (
             SurfaceColorSpace::Bt2100Pq,
             TextureFormat::Rgb10a2Unorm,
             OutputEncoding::Pq,
-            2.0 / 1023.0,
         ),
     ] {
         let case = OffscreenOutputCase {
@@ -1456,7 +1467,7 @@ fn assert_negative_pixels_match_reference(gpu: &OffscreenTestGpu) {
             format,
             encoding,
             peak_nits: HDR_REFERENCE_WHITE_NITS,
-            tolerance,
+            tolerance: 2.0,
         };
         let actual = gpu.render(OffscreenRenderRequest {
             color_space,
@@ -1472,11 +1483,10 @@ fn assert_negative_pixels_match_reference(gpu: &OffscreenTestGpu) {
         let reference = output_reference(case, HDR_REFERENCE_WHITE_NITS);
         for (index, patch) in patches.into_iter().enumerate() {
             let composite = composite_linear(patch.map(f64::from), [1.0; 3]);
-            assert_rgba_close(
+            case.assert_pixel(
                 "negative image RGB",
                 &actual[index],
                 reference.transform([composite[0], composite[1], composite[2], 1.0]),
-                tolerance,
             );
         }
     }
@@ -1520,7 +1530,7 @@ fn assert_measured_linear_peak_reaches_presentation(gpu: &OffscreenTestGpu) {
         format: TextureFormat::Rgba8UnormSrgb,
         encoding: OutputEncoding::SdrSrgbHardware,
         peak_nits: HDR_REFERENCE_WHITE_NITS,
-        tolerance: 2.0 / 255.0,
+        tolerance: 2.0,
     };
     let patches: Vec<[f64; 4]> = image
         .store
@@ -1536,7 +1546,10 @@ fn assert_measured_linear_peak_reaches_presentation(gpu: &OffscreenTestGpu) {
     for wrong_peak in [255.0, 1_000.0, HDR_REFERENCE_WHITE_NITS] {
         let wrong = output_reference(case, wrong_peak);
         assert!(patches.iter().any(|&patch| {
-            let (expected, other) = (reference.transform(patch), wrong.transform(patch));
+            let (expected, other) = (
+                case.codes(reference.transform(patch)),
+                case.codes(wrong.transform(patch)),
+            );
             (0..3).any(|c| (expected[c] - other[c]).abs() > 2.0 * case.tolerance)
         }));
     }
@@ -1552,12 +1565,7 @@ fn assert_measured_linear_peak_reaches_presentation(gpu: &OffscreenTestGpu) {
         blur_panels: &[],
     });
     for (pixel, patch) in actual.iter().zip(patches) {
-        assert_rgba_close(
-            "measured linear peak",
-            pixel,
-            reference.transform(patch),
-            case.tolerance,
-        );
+        case.assert_pixel("measured linear peak", pixel, reference.transform(patch));
     }
 }
 
@@ -1581,7 +1589,7 @@ fn assert_frosted_panels_compress_the_backdrop(gpu: &OffscreenTestGpu) {
         format: TextureFormat::Rgba8UnormSrgb,
         encoding: OutputEncoding::SdrSrgbHardware,
         peak_nits: HDR_REFERENCE_WHITE_NITS,
-        tolerance: 2.0 / 255.0,
+        tolerance: 2.0,
     };
     let source_peak_nits = LEVEL * HDR_REFERENCE_WHITE_NITS;
     let reference = output_reference(case, source_peak_nits);
@@ -1607,32 +1615,17 @@ fn assert_frosted_panels_compress_the_backdrop(gpu: &OffscreenTestGpu) {
     let image = uniform(LEVEL, 1.0);
     let level = f64::from(LEVEL);
     let frosted = render(&image, BackgroundMode::Black, &[panel(1.0)]);
-    assert_rgba_close(
-        "under the panel",
-        &frosted[2],
-        grey(compress(level)),
-        case.tolerance,
-    );
-    assert_rgba_close("beside the panel", &frosted[5], grey(level), case.tolerance);
+    case.assert_pixel("under the panel", &frosted[2], grey(compress(level)));
+    case.assert_pixel("beside the panel", &frosted[5], grey(level));
 
     let fading = render(&image, BackgroundMode::Black, &[panel(0.5)]);
     let mixed = 0.5 * level + 0.5 * compress(level);
-    assert_rgba_close(
-        "under a fading panel",
-        &fading[2],
-        grey(mixed),
-        case.tolerance,
-    );
+    case.assert_pixel("under a fading panel", &fading[2], grey(mixed));
 
     // A blurred checkerboard is its mean grey.
     let transparent = uniform(0.0, 0.0);
     let checker = render(&transparent, BackgroundMode::Checkerboard, &[panel(1.0)]);
-    assert_rgba_close(
-        "over the checkerboard",
-        &checker[2],
-        grey(compress(0.25)),
-        case.tolerance,
-    );
+    case.assert_pixel("over the checkerboard", &checker[2], grey(compress(0.25)));
 }
 
 fn output_reference(case: OffscreenOutputCase, source_peak_nits: f32) -> OutputTransform {
@@ -1645,10 +1638,10 @@ fn output_reference(case: OffscreenOutputCase, source_peak_nits: f32) -> OutputT
     }
 }
 
-fn assert_rgba_close(context: &str, actual: &[f32; 4], expected: [f64; 4], tolerance: f64) {
-    for (channel, (&actual, expected)) in actual.iter().zip(expected).enumerate() {
+fn assert_rgba_close(context: &str, actual: [f64; 4], expected: [f64; 4], tolerance: f64) {
+    for (channel, (actual, expected)) in actual.into_iter().zip(expected).enumerate() {
         assert!(
-            (f64::from(actual) - expected).abs() <= tolerance,
+            (actual - expected).abs() <= tolerance,
             "{context} channel {channel}: expected {expected}, got {actual}",
         );
     }
@@ -1707,6 +1700,8 @@ fn render_offscreen_scene(
         ui_layer.render(device, queue, egui_frame(size, color), size);
     }
     let has_image = canonical_pixels.is_some() || tiled_resources.is_some();
+    // Without the diagnostics pattern, as the app normally builds the pipeline.
+    let diagnostics_pattern = false;
     let mut params = shader_parameters(
         test_surface_selection_with_output(candidate, output),
         rendering_options,
@@ -1714,7 +1709,7 @@ fn render_offscreen_scene(
         source_peak_nits,
         viewport_dimensions,
         view_transform,
-        true,
+        diagnostics_pattern,
     );
     let fallback_tile_cache;
     let selected_tile_cache = if let Some(tile_cache) = tiled_resources {
@@ -1727,7 +1722,8 @@ fn render_offscreen_scene(
     };
     let mut presentation = PresentationResources::new(
         device,
-        candidate.format,
+        candidate,
+        diagnostics_pattern,
         params,
         &PresentationBindings {
             coarse_texture: &coarse_texture,

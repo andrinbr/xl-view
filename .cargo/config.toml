@@ -1,4 +1,4 @@
 # Statically link the MSVC runtime across the dependency graph so portable builds
-# do not require the Visual C++ Redistributable.
-[target.x86_64-pc-windows-msvc]
+# do not require the Visual C++ Redistributable. The cfg covers x86_64 and ARM64.
+[target.'cfg(all(target_os = "windows", target_env = "msvc"))']
 rustflags = ["-C", "target-feature=+crt-static"]

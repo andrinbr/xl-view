@@ -367,13 +367,14 @@ pub(super) fn resample_lanczos2(
     scratch: &mut ResamplingScratch,
     is_canceled: impl FnMut() -> bool,
 ) -> Result<usize, ResampleError> {
-    resample_lanczos2_rows(
+    let source_pixels = resample_lanczos2_rows(
         source.dimensions(),
         view,
         scratch,
         is_canceled,
         |row, start, destination| source.read_canonical_row_range_rgba_f32(row, start, destination),
-    )
+    )?;
+    Ok(source_pixels.saturating_mul(source.stored_bytes_per_pixel()))
 }
 
 #[expect(clippy::too_many_lines)] // Keeps the cancelable convolution, memory-limited output, and 64 MiB-per-axis coefficient tables in one transaction.
@@ -511,10 +512,7 @@ fn resample_lanczos2_rows(
     }
     skip_empty_output_rows(&scratch.vertical, target.height, &mut next_target_y);
     ensure_output_rows_complete(next_target_y, target.height, scratch.active_rows.len())?;
-    let source_bytes = source_row_pixels
-        .saturating_mul(source_rows_read)
-        .saturating_mul(CANONICAL_BYTES_PER_PIXEL);
-    Ok(source_bytes)
+    Ok(source_row_pixels.saturating_mul(source_rows_read))
 }
 
 #[inline]
@@ -1109,7 +1107,7 @@ mod tests {
         let smallest_start = AtomicU32::new(u32::MAX);
         let widest_row = AtomicUsize::new(0);
         let mut scratch = ResamplingScratch::default();
-        let source_bytes = resample_lanczos2_rows(
+        let source_pixels = resample_lanczos2_rows(
             (100, 100),
             centered_view((100, 100), (10, 10), 2.0),
             &mut scratch,
@@ -1128,7 +1126,7 @@ mod tests {
         assert!(rows_read.load(Ordering::Relaxed) < 100);
         assert!(smallest_start.load(Ordering::Relaxed) > 0);
         assert!(widest_row.load(Ordering::Relaxed) < 100);
-        assert!(source_bytes < 100 * 100 * CANONICAL_BYTES_PER_PIXEL);
+        assert!(source_pixels < 100 * 100);
     }
 
     #[test]

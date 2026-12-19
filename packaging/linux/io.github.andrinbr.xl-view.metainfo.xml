@@ -50,12 +50,24 @@
   </branding>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/andrinbr/xl-view/v0.6.0/docs/screenshots/xl-view-example-image.png</image>
+      <image>https://raw.githubusercontent.com/andrinbr/xl-view/v0.7.0/docs/screenshots/xl-view-example-image.png</image>
       <caption>A large HDR panorama with the info sidebar open</caption>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.7.0" date="2026-12-19">
+      <url type="details">https://github.com/andrinbr/xl-view/releases/tag/v0.7.0</url>
+      <description>
+        <p>This release adds ARM64 builds for Linux and Windows, switches to DirectX 12 on Windows, and makes decoding faster and lighter on memory.</p>
+        <ul>
+          <li>Added ARM64 builds for Linux and Windows</li>
+          <li>Switched to DirectX 12 on Windows, which enables HDR output on devices whose drivers offer it only through DirectX 12, such as Snapdragon laptops</li>
+          <li>Made decoding faster: images decode in 16-58% less time, and images without transparency use 22-24% less memory</li>
+          <li>Fixed more images with premultiplied alpha failing to open</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.6.0" date="2026-12-13">
       <url type="details">https://github.com/andrinbr/xl-view/releases/tag/v0.6.0</url>
       <description>

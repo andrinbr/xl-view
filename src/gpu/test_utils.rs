@@ -1,13 +1,10 @@
 //! Shared support for GPU unit tests, which exist only in the binary crate.
 
 pub(super) fn request_native_test_gpu(
-    backends: wgpu::Backends,
     required_features: wgpu::Features,
     requirement: &str,
 ) -> (wgpu::Device, wgpu::Queue) {
-    let mut instance_descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-    instance_descriptor.backends = backends;
-    let instance = wgpu::Instance::new(instance_descriptor);
+    let instance = super::create_instance(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         compatible_surface: None,
         force_fallback_adapter: false,

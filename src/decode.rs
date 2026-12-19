@@ -3,8 +3,9 @@
 //! The module boundary is one oriented canonical tile store in linear-light
 //! BT.2020. Every image is decoded to one contiguous in-memory row-major
 //! premultiplied RGBA16F buffer plus a bounded straight-alpha whole-image
-//! preview.
-//! `jxl` applies orientation and writes directly into that RGBA16F allocation.
+//! preview. Images without an alpha channel store RGB16F instead, and readers
+//! add the alpha of 1.
+//! `jxl` applies orientation and writes directly into that allocation.
 //! Bounded worker-local scratch converts its actual output profile through
 //! `moxcms`, samples the straight-alpha preview, and overwrites the allocation.
 //! PQ and HLG are linearized before gamut conversion. PQ becomes absolute
@@ -15,11 +16,15 @@
 //! 203-nit HDR reference white. SDR remains relative, with encoded white mapped to
 //! working-space `1.0`.
 //!
-//! For images encoded with associated (premultiplied) alpha, only SDR
-//! or linear RGB in the original color encoding is supported. RGB is
-//! unpremultiplied before conversion with `moxcms`, with transparent pixels
-//! becoming black. Opaque and straight-alpha images also support grayscale,
-//! XYB, and HDR.
+//! Associated (premultiplied) alpha premultiplies color in the embedded
+//! encoding. Color is unpremultiplied in that encoding, before linearization
+//! and conversion with `moxcms`, with transparent pixels becoming black.
+//! XYB with an ICC profile or non-D65 grayscale is unsupported, because `jxl`
+//! outputs it in a linear fallback encoding. XYB PQ and HLG are unsupported
+//! too, because amplified codec noise would fringe their soft edges. Opaque
+//! and straight-alpha images support all of these. XYB with an SDR transfer
+//! clamps color to its alpha against that noise, which also drops the
+//! extended range of float samples.
 //!
 //! Multi-frame animations stop after the first displayable frame. Complete
 //! EXIF/XMP collected by that point is retained, so later metadata may be absent.
@@ -50,7 +55,7 @@ pub const TILE_SIZE: u32 = 512;
 // Eight source pixels preserve one filtering texel through three tile mip
 // levels. More deeply minified views continue sampling the coarse preview.
 pub const TILE_GUTTER: u32 = 8;
-/// Size of one canonical premultiplied RGBA16F pixel.
+/// Size of one canonical premultiplied RGBA16F pixel, as tiles are read.
 pub const CANONICAL_BYTES_PER_PIXEL: usize = size_of::<CanonicalPixel>();
 /// Largest finite f16, the range of the canonical pixel format.
 pub const MAX_FINITE_F16: f32 = half::f16::MAX.to_f32_const();
@@ -180,7 +185,10 @@ pub struct ImageMetadata {
 
 #[derive(Debug)]
 pub struct DecodedTileStore {
-    pixels: Vec<CanonicalPixel>,
+    /// Row-major canonical f16 bits.
+    samples: Vec<u16>,
+    /// Samples per pixel. 3 for opaque images, 4 with alpha.
+    channels: usize,
     width: u32,
     height: u32,
     coarse_width: u32,
@@ -259,31 +267,44 @@ impl DecodedTileStore {
             .checked_add(usize_from_u32(range_width))
             .ok_or_else(|| io::Error::other("canonical row end overflowed"))?;
         let source = self
-            .pixels
-            .get(range_start..range_end)
+            .samples
+            .get(range_start * self.channels..range_end * self.channels)
             .ok_or_else(|| io::Error::other("canonical row storage is incomplete"))?;
-        for (encoded, samples) in source
-            .as_flattened()
-            .chunks(HALF_CONVERSION_CHUNK_SAMPLES)
+        let mut scratch = [0.0; HALF_CONVERSION_CHUNK_SAMPLES];
+        for (encoded, rgba) in source
+            .chunks(HALF_CONVERSION_CHUNK_SAMPLES / 4 * self.channels)
             .zip(destination.chunks_mut(HALF_CONVERSION_CHUNK_SAMPLES))
         {
-            encoded
-                .reinterpret_cast::<half::f16>()
-                .convert_to_f32_slice(samples);
+            let encoded = encoded.reinterpret_cast::<half::f16>();
+            if self.channels == 4 {
+                encoded.convert_to_f32_slice(rgba);
+                continue;
+            }
+            // Converting whole slices uses SIMD, so alpha is added afterwards.
+            let rgb = &mut scratch[..encoded.len()];
+            encoded.convert_to_f32_slice(rgb);
+            for (rgba, rgb) in rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rgb.as_chunks::<3>().0)
+            {
+                *rgba = [rgb[0], rgb[1], rgb[2], 1.0];
+            }
         }
         Ok(())
     }
 
+    /// Size of one stored pixel, which has no alpha in opaque images.
+    #[must_use]
+    pub fn stored_bytes_per_pixel(&self) -> usize {
+        self.channels * size_of::<u16>()
+    }
+
     #[must_use]
     pub fn memory_cost_bytes(&self) -> usize {
-        self.pixels
-            .len()
-            .saturating_mul(size_of::<CanonicalPixel>())
-            .saturating_add(
-                self.coarse_pixels
-                    .len()
-                    .saturating_mul(size_of::<CoarsePixel>()),
-            )
+        size_of_val(self.samples.as_slice())
+            .saturating_add(size_of_val(self.coarse_pixels.as_slice()))
     }
 
     #[must_use]
@@ -328,54 +349,31 @@ impl DecodedTileStore {
         ];
         let origin_x = tile_x * TILE_SIZE;
         let origin_y = tile_y * TILE_SIZE;
-        let width = usize_from_u32(self.width);
+        let row_samples = usize_from_u32(self.width) * self.channels;
 
         for output_y in 0..extent {
             let source_y = origin_y
                 .saturating_add(output_y)
                 .saturating_sub(TILE_GUTTER)
                 .min(self.height - 1);
-            let destination_row = &mut output
-                [usize_from_u32(output_y) * row_bytes..usize_from_u32(output_y + 1) * row_bytes];
-            for output_x in 0..extent {
+            let source_row = &self.samples[usize_from_u32(source_y) * row_samples..][..row_samples];
+            let destination_row = &mut output[usize_from_u32(output_y) * row_bytes..][..row_bytes];
+            let destination_pixels = destination_row
+                .as_chunks_mut::<CANONICAL_BYTES_PER_PIXEL>()
+                .0;
+            for (output_x, destination) in (0..extent).zip(destination_pixels) {
                 let source_x = origin_x
                     .saturating_add(output_x)
                     .saturating_sub(TILE_GUTTER)
                     .min(self.width - 1);
-                let source_index = usize_from_u32(source_y) * width + usize_from_u32(source_x);
-                let destination_index = usize_from_u32(output_x) * CANONICAL_BYTES_PER_PIXEL;
-                for (destination, bits) in destination_row
-                    [destination_index..destination_index + CANONICAL_BYTES_PER_PIXEL]
-                    .as_chunks_mut::<2>()
-                    .0
-                    .iter_mut()
-                    .zip(self.pixels[source_index])
-                {
-                    *destination = bits.to_le_bytes();
-                }
+                let pixel =
+                    &source_row[usize_from_u32(source_x) * self.channels..][..self.channels];
+                let alpha = pixel.get(3).copied().unwrap_or(half::f16::ONE.to_bits());
+                *destination =
+                    bytemuck::cast([pixel[0], pixel[1], pixel[2], alpha].map(u16::to_le));
             }
         }
         Ok(output)
-    }
-
-    fn new(
-        width: u32,
-        height: u32,
-        coarse_width: u32,
-        coarse_height: u32,
-        coarse_downsample: u32,
-        coarse_pixels: Vec<CoarsePixel>,
-        pixels: Vec<CanonicalPixel>,
-    ) -> Self {
-        Self {
-            pixels,
-            width,
-            height,
-            coarse_width,
-            coarse_height,
-            coarse_downsample,
-            coarse_pixels,
-        }
     }
 }
 
@@ -536,7 +534,7 @@ pub enum DecodeError {
         "decoded prefetch needs {required} bytes but only {available} cache bytes are available"
     )]
     PrefetchTooLarge { required: u64, available: u64 },
-    #[error("failed to reserve {required} bytes for the decoded RGBA16F image: {source}")]
+    #[error("failed to reserve {required} bytes for the decoded image: {source}")]
     OutputAllocation {
         required: usize,
         #[source]
@@ -552,9 +550,11 @@ pub enum DecodeError {
     SizeOverflow,
     #[error("unsupported JPEG XL extra channel: {0}")]
     UnsupportedExtraChannel(String),
-    #[error("associated alpha with XYB, grayscale, or PQ/HLG input is unsupported")]
+    #[error(
+        "associated alpha is unsupported for XYB with an ICC profile, non-D65 grayscale, or PQ/HLG"
+    )]
     UnsupportedAssociatedAlphaEncoding,
-    #[error("color conversion produced a non-finite RGBA16F sample")]
+    #[error("color conversion produced a non-finite 16-bit float sample")]
     NonFiniteOutput,
     #[error("unsupported color profile: {0}")]
     UnsupportedColorProfile(String),
@@ -589,6 +589,47 @@ mod tests {
         );
     }
 
+    fn tile_store(width: u32, height: u32, channels: usize, samples: Vec<u16>) -> DecodedTileStore {
+        DecodedTileStore {
+            samples,
+            channels,
+            width,
+            height,
+            coarse_width: 1,
+            coarse_height: 1,
+            coarse_downsample: 1,
+            coarse_pixels: vec![[0.0; 4]],
+        }
+    }
+
+    #[test]
+    fn opaque_stores_read_like_rgba_with_alpha_one() {
+        // Rows cross the 256-pixel conversion batches and end in a partial one.
+        let (width, height) = (600_u32, 3_u32);
+        let rgb: Vec<[u16; 3]> = (0..1_800_u16).map(|i| [i, i + 5_000, i + 10_000]).collect();
+        let rgba = rgb
+            .iter()
+            .map(|&[red, green, blue]| [red, green, blue, half::f16::ONE.to_bits()])
+            .collect::<Vec<_>>()
+            .into_flattened();
+        let opaque = tile_store(width, height, 3, rgb.into_flattened());
+        let rgba = tile_store(width, height, 4, rgba);
+        for tile_x in 0..2 {
+            assert_eq!(
+                opaque.read_tile_rgba16f(tile_x, 0).unwrap(),
+                rgba.read_tile_rgba16f(tile_x, 0).unwrap()
+            );
+        }
+        let read_row = |store: &DecodedTileStore| {
+            let mut row = vec![0.0; 597 * 4];
+            store
+                .read_canonical_row_range_rgba_f32(2, 3, &mut row)
+                .unwrap();
+            row
+        };
+        assert_eq!(read_row(&opaque), read_row(&rgba));
+    }
+
     #[test]
     fn canonical_row_ranges_decode_only_selected_columns() {
         let pixels = (0..6_u16)
@@ -598,7 +639,7 @@ mod tests {
                     .map(half::f16::to_bits)
             })
             .collect::<Vec<_>>();
-        let store = DecodedTileStore::new(3, 2, 1, 1, 1, vec![[0.0; 4]], pixels);
+        let store = tile_store(3, 2, 4, pixels.into_flattened());
         let mut selected = [0.0; 8];
         store
             .read_canonical_row_range_rgba_f32(1, 1, &mut selected)
@@ -619,8 +660,7 @@ mod tests {
         let half_bits = (0..sample_count)
             .map(|index| u16::try_from(index * 61 % 0x7bff).unwrap())
             .collect::<Vec<_>>();
-        let pixels = half_bits.as_chunks::<4>().0.to_vec();
-        let store = DecodedTileStore::new(width, 1, 1, 1, 1, vec![[0.0; 4]], pixels);
+        let store = tile_store(width, 1, 4, half_bits.clone());
         let mut actual = vec![0.0; sample_count];
 
         store

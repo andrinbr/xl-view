@@ -16,12 +16,13 @@ podman run --rm --userns=keep-id:uid=1000,gid=1000 --volume "$PWD:/work:Z" xl-vi
 ```
 
 The container compiles, packages, and audits the mounted source tree. The result
-is written to `target/appimage/xl-view-vX.Y.Z-linux-x86_64.AppImage`, together
+is written to `target/appimage/xl-view-vX.Y.Z-linux-ARCH.AppImage`, together
 with the `.zsync` file that AppImage updaters such as Gear Lever and
-AppImageUpdate download from the latest GitHub release.
+AppImageUpdate download from the latest GitHub release. `ARCH` is the build
+machine's architecture, `x86_64` or `aarch64`.
 
 Verify that it starts with:
 
 ```console
-target/appimage/xl-view-vX.Y.Z-linux-x86_64.AppImage --version
+target/appimage/xl-view-vX.Y.Z-linux-ARCH.AppImage --version
 ```

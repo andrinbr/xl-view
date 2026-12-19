@@ -8,7 +8,6 @@ use tracing_subscriber::EnvFilter;
 
 use crate::APPLICATION_NAME;
 use crate::error::{AppError, RuntimeError};
-use crate::gpu::GpuInitializationError;
 
 const DEFAULT_LOG_FILTER: &str = "xl_view=info";
 
@@ -97,9 +96,9 @@ fn should_show_startup_error_dialog(
         #[cfg(target_os = "linux")]
         AppError::NoNativeWayland => x11_display_available,
         AppError::SystemMemory(_) => true,
-        AppError::Runtime(RuntimeError::GpuInitialization(
-            GpuInitializationError::BackendUnavailable { .. },
-        )) => true,
+        // Without a GPU the window never opens, so a launch from the desktop
+        // would otherwise end without any message.
+        AppError::Runtime(RuntimeError::GpuInitialization(_)) => true,
         AppError::EventLoop(_) | AppError::Runtime(_) => false,
     }
 }
@@ -173,6 +172,7 @@ pub fn install_panic_hook() {
 mod tests {
     use super::*;
     use crate::error::RuntimeError;
+    use crate::gpu::GpuInitializationError;
 
     #[test]
     fn panic_payloads_have_readable_messages() {
@@ -222,16 +222,16 @@ mod tests {
     }
 
     #[test]
-    fn backend_unavailable_dialog_is_limited_to_desktop_launches() {
-        let error = AppError::from(RuntimeError::from(
-            GpuInitializationError::backend_unavailable(
-                crate::gpu::native_backend_order()[0].unavailable_message(),
-                wgpu::RequestAdapterError::EnvNotSet,
-            ),
-        ));
+    fn gpu_initialization_dialog_is_limited_to_desktop_launches() {
+        for initialization in [
+            GpuInitializationError::BackendUnavailable(wgpu::RequestAdapterError::EnvNotSet),
+            GpuInitializationError::DeviceCreation(Box::new(io::Error::other("device failed"))),
+        ] {
+            let error = AppError::from(RuntimeError::from(initialization));
 
-        assert!(should_show_startup_error_dialog(&error, false, false));
-        assert!(!should_show_startup_error_dialog(&error, true, true));
+            assert!(should_show_startup_error_dialog(&error, false, false));
+            assert!(!should_show_startup_error_dialog(&error, true, true));
+        }
     }
 
     #[test]

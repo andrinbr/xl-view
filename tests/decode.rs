@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use xl_view::color::HDR_REFERENCE_WHITE_NITS;
 use xl_view::decode::{
-    CANONICAL_BYTES_PER_PIXEL, DecodeError, DecodeLimits, DecodedImage, HISTOGRAM_BINS_PER_STOP,
+    DecodeError, DecodeLimits, DecodedImage, HISTOGRAM_BINS_PER_STOP,
     HISTOGRAM_REFERENCE_WHITE_BIN, LinearUnit, SourceColorEncoding, SourceDynamicRange,
     TILE_GUTTER, TILE_SIZE, decode_file, decode_memory,
 };
@@ -467,17 +467,18 @@ fn corrupt_and_truncated_inputs_return_typed_errors() {
 }
 
 #[test]
-fn output_storage_accounts_for_one_canonical_rgba_buffer() {
-    const RGBA_BYTES: usize = 1_024 * 1_024 * CANONICAL_BYTES_PER_PIXEL;
-    let decoded = decode_file(
-        &fixture("test_pattern-sRGB.jxl"),
-        DecodeLimits::from_memory_ceiling_mib(64),
-    )
-    .unwrap();
-    assert_eq!(
-        decoded.memory_cost_bytes,
-        RGBA_BYTES + size_of_val(decoded.store.coarse_pixels())
-    );
+fn output_storage_accounts_for_one_canonical_buffer_without_alpha_when_opaque() {
+    for (name, samples_per_pixel) in [("test_pattern-sRGB.jxl", 3), ("alpha.jxl", 4)] {
+        let decoded =
+            decode_file(&fixture(name), DecodeLimits::from_memory_ceiling_mib(64)).unwrap();
+        let pixels = usize::try_from(decoded.width * decoded.height).unwrap();
+        assert_eq!(
+            decoded.memory_cost_bytes,
+            pixels * samples_per_pixel * size_of::<u16>()
+                + size_of_val(decoded.store.coarse_pixels()),
+            "{name}"
+        );
+    }
 }
 
 #[test]

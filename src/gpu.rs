@@ -56,7 +56,6 @@ pub(super) struct GpuOptions {
 }
 
 /// Callbacks through which the renderer reaches the application event loop.
-#[derive(Clone)]
 pub(super) struct GpuCallbacks {
     pub(super) report_failure: FailureReporter,
     pub(super) work_ready: WorkReadyNotifier,
@@ -75,14 +74,19 @@ pub(super) fn create_fullscreen_render_pipeline(
     label: &str,
     shader: &wgpu::ShaderModule,
     target_format: wgpu::TextureFormat,
+    constants: &[(&str, f64)],
 ) -> wgpu::RenderPipeline {
+    let compilation_options = wgpu::PipelineCompilationOptions {
+        constants,
+        ..Default::default()
+    };
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(label),
         layout: None,
         vertex: wgpu::VertexState {
             module: shader,
             entry_point: Some("vs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options: compilation_options.clone(),
             buffers: &[],
         },
         primitive: wgpu::PrimitiveState::default(),
@@ -91,7 +95,7 @@ pub(super) fn create_fullscreen_render_pipeline(
         fragment: Some(wgpu::FragmentState {
             module: shader,
             entry_point: Some("fs_main"),
-            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            compilation_options,
             targets: &[Some(target_format.into())],
         }),
         multiview_mask: None,
@@ -99,121 +103,51 @@ pub(super) fn create_fullscreen_render_pipeline(
     })
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct NativeBackend {
-    name: &'static str,
-    backends: wgpu::Backends,
-    unavailable_message: &'static str,
-}
-
-impl NativeBackend {
-    pub(super) const fn name(self) -> &'static str {
-        self.name
-    }
-
-    pub(super) const fn backends(self) -> wgpu::Backends {
-        self.backends
-    }
-
-    pub(super) const fn unavailable_message(self) -> &'static str {
-        self.unavailable_message
-    }
-}
-
 #[cfg(target_os = "linux")]
-const NATIVE_BACKEND_ORDER: &[NativeBackend] = &[NativeBackend {
-    name: "Vulkan",
-    backends: wgpu::Backends::VULKAN,
-    unavailable_message: "Vulkan is unavailable: the Vulkan loader, driver, or a compatible GPU adapter could not be found. Install or update the GPU vendor's Vulkan-capable driver",
-}];
+const BACKEND: wgpu::Backends = wgpu::Backends::VULKAN;
+#[cfg(target_os = "linux")]
+const BACKEND_UNAVAILABLE_MESSAGE: &str = "Vulkan is unavailable: the Vulkan loader, driver, or a compatible GPU adapter could not be found. Install or update the GPU vendor's Vulkan-capable driver";
 
+// Windows uses DirectX 12 because some drivers, such as Qualcomm's, offer
+// BT.2100 PQ output only through DirectX 12.
 #[cfg(target_os = "windows")]
-const NATIVE_BACKEND_ORDER: &[NativeBackend] = &[
-    NativeBackend {
-        name: "Vulkan",
-        backends: wgpu::Backends::VULKAN,
-        unavailable_message: "Vulkan is unavailable: the Vulkan loader, driver, or a compatible GPU adapter could not be found. Install or update the GPU vendor's Vulkan-capable driver",
-    },
-    NativeBackend {
-        name: "DirectX 12",
-        backends: wgpu::Backends::DX12,
-        unavailable_message: "Vulkan and DirectX 12 are unavailable: neither backend found a compatible GPU adapter. Vulkan was tried first, followed by DirectX 12. Install or update the GPU driver and Windows",
-    },
-];
+const BACKEND: wgpu::Backends = wgpu::Backends::DX12;
+#[cfg(target_os = "windows")]
+const BACKEND_UNAVAILABLE_MESSAGE: &str = "DirectX 12 is unavailable: no compatible GPU adapter could be found. Install or update the GPU driver and Windows";
 
 #[cfg(target_os = "macos")]
-const NATIVE_BACKEND_ORDER: &[NativeBackend] = &[NativeBackend {
-    name: "Metal",
-    backends: wgpu::Backends::METAL,
-    unavailable_message: "Metal is unavailable: no compatible GPU adapter could be found. Update macOS and verify that this Mac supports Metal",
-}];
+const BACKEND: wgpu::Backends = wgpu::Backends::METAL;
+#[cfg(target_os = "macos")]
+const BACKEND_UNAVAILABLE_MESSAGE: &str = "Metal is unavailable: no compatible GPU adapter could be found. Update macOS and verify that this Mac supports Metal";
 
-pub(super) const fn native_backend_order() -> &'static [NativeBackend] {
-    NATIVE_BACKEND_ORDER
-}
-
-#[cfg(test)]
-pub(super) const fn native_backends() -> wgpu::Backends {
-    let mut backends = wgpu::Backends::empty();
-    let mut index = 0;
-    while index < NATIVE_BACKEND_ORDER.len() {
-        backends = backends.union(NATIVE_BACKEND_ORDER[index].backends());
-        index += 1;
+/// Creates an instance for this platform's backend.
+fn create_instance(mut descriptor: wgpu::InstanceDescriptor) -> wgpu::Instance {
+    descriptor.backends = BACKEND;
+    // Indirect draw and dispatch validation compiles two compute pipelines when
+    // the device is created. XL-View and egui make no indirect calls.
+    descriptor
+        .flags
+        .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    // The default compiler setting looks for dxcompiler.dll, which Windows does
+    // not ship, so the search reaches the current folder and PATH. FXC ships in
+    // System32, which Windows searches before both.
+    #[cfg(target_os = "windows")]
+    {
+        descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
     }
-    backends
+    wgpu::Instance::new(descriptor)
 }
 
 pub(super) fn initialize(
-    mut descriptor: impl FnMut() -> wgpu::InstanceDescriptor,
+    descriptor: wgpu::InstanceDescriptor,
     window: &Arc<dyn Window>,
     options: GpuOptions,
-    callbacks: &GpuCallbacks,
+    callbacks: GpuCallbacks,
 ) -> Result<GpuState, GpuInitializationError> {
-    for (index, backend) in native_backend_order().iter().copied().enumerate() {
-        let mut descriptor = descriptor();
-        descriptor.backends = backend.backends();
-        let instance = wgpu::Instance::new(descriptor);
-        match surface::initialize(
-            &instance,
-            backend,
-            Arc::clone(window),
-            options,
-            callbacks.clone(),
-        ) {
-            Ok(gpu) => return Ok(gpu),
-            Err(
-                error @ (GpuInitializationError::BackendUnavailable { .. }
-                | GpuInitializationError::SurfaceCreation(_)),
-            ) => {
-                if let Some(fallback) = native_backend_order().get(index + 1) {
-                    tracing::warn!(
-                        backend = backend.name(),
-                        fallback_backend = fallback.name(),
-                        error = %error,
-                        "GPU backend initialization failed, trying fallback"
-                    );
-                } else {
-                    return Err(error);
-                }
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!("at least one native GPU backend must be attempted")
-}
-
-#[cfg(all(test, target_os = "windows"))]
-mod tests {
-    use super::native_backend_order;
-
-    #[test]
-    fn windows_tries_vulkan_before_directx_12() {
-        let order = native_backend_order();
-
-        assert_eq!(order.len(), 2);
-        assert_eq!(order[0].name(), "Vulkan");
-        assert_eq!(order[0].backends(), wgpu::Backends::VULKAN);
-        assert_eq!(order[1].name(), "DirectX 12");
-        assert_eq!(order[1].backends(), wgpu::Backends::DX12);
-    }
+    surface::initialize(
+        create_instance(descriptor),
+        Arc::clone(window),
+        options,
+        callbacks,
+    )
 }

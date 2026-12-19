@@ -120,10 +120,8 @@ mod tests {
 
     #[test]
     fn backend_discovery_failure_has_its_own_runtime_category() {
-        let initialization = GpuInitializationError::backend_unavailable(
-            crate::gpu::native_backend_order()[0].unavailable_message(),
-            wgpu::RequestAdapterError::EnvNotSet,
-        );
+        let initialization =
+            GpuInitializationError::BackendUnavailable(wgpu::RequestAdapterError::EnvNotSet);
         let error = AppError::from(RuntimeError::from(initialization));
 
         assert_eq!(error.category(), "gpu_backend_unavailable");

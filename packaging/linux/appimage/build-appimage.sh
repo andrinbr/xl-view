@@ -5,7 +5,10 @@ set -eu
 APPLICATION_ID=io.github.andrinbr.xl-view
 OUTPUT_DIR=/work/target/appimage
 PACKAGER_CONFIG=packaging/linux/Packager.toml
-UPDATE_INFORMATION='gh-releases-zsync|andrinbr|xl-view|latest|xl-view-*-linux-x86_64.AppImage.zsync'
+# The container runs natively, so the machine architecture (x86_64 or aarch64)
+# is the package architecture. Each AppImage updates only from its own .zsync.
+ARCH=$(uname -m)
+UPDATE_INFORMATION="gh-releases-zsync|andrinbr|xl-view|latest|xl-view-*-linux-$ARCH.AppImage.zsync"
 release_dir=${CARGO_TARGET_DIR:?CARGO_TARGET_DIR must be set by the builder image}/release
 
 # Create an isolated workspace for packaging and inspection.
@@ -108,7 +111,7 @@ grep -Fq "<release version=\"$version\"" "$metainfo" \
     || { echo "$metainfo has no <release version=\"$version\"> entry" >&2; exit 1; }
 
 # Publish only the audited AppImage to the mounted source tree.
-OUTPUT="$OUTPUT_DIR/xl-view-v${version}-linux-x86_64.AppImage"
+OUTPUT="$OUTPUT_DIR/xl-view-v${version}-linux-${ARCH}.AppImage"
 mkdir -p "$OUTPUT_DIR"
 install -m 0755 "$appimage" "$OUTPUT"
 

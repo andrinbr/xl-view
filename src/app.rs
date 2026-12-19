@@ -1341,14 +1341,12 @@ impl ApplicationHandler for Application {
             }),
         };
         match gpu::initialize(
-            || {
-                wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
-                    event_loop.owned_display_handle(),
-                ))
-            },
+            wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+                event_loop.owned_display_handle(),
+            )),
             &window,
             self.gpu_options,
-            &callbacks,
+            callbacks,
         ) {
             Ok(mut gpu) => {
                 if let Some(image) = self.session.take_decoded_image()

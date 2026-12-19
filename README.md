@@ -33,17 +33,18 @@ targets JPEG XL and handles large images such as panoramas.
 
 ## Installation
 
-Prebuilt packages for Linux and Windows (x86_64) and macOS (Apple silicon)
+Prebuilt packages for Linux and Windows (x86_64 and ARM64) and macOS (Apple silicon)
 are available from the
 [releases page](https://github.com/andrinbr/xl-view/releases).
 
 ### Linux
 
-Download the AppImage, make it executable, and run it:
+Download the AppImage for your architecture, `x86_64` or `aarch64`, make it
+executable, and run it:
 
 ```console
-chmod +x xl-view-vX.Y.Z-linux-x86_64.AppImage
-./xl-view-vX.Y.Z-linux-x86_64.AppImage path/to/image.jxl
+chmod +x xl-view-vX.Y.Z-linux-ARCH.AppImage
+./xl-view-vX.Y.Z-linux-ARCH.AppImage path/to/image.jxl
 ```
 
 As an alternative to running it directly, you can integrate the AppImage into
@@ -94,8 +95,8 @@ To build release packages yourself, follow the instructions for the
 
 ## Requirements
 
-- **A compatible graphics backend:** XL-View uses Vulkan on Linux, Vulkan or
-  DirectX 12 on Windows, and Metal on macOS.
+- **A compatible graphics backend:** XL-View uses Vulkan on Linux, DirectX 12
+  on Windows, and Metal on macOS.
 - **A native Wayland session on Linux:** there is no X11 fallback. HDR output
   additionally requires compositor HDR and Wayland color-management support.
 - **HDR support:** an HDR-capable display and compatible display environment
@@ -178,8 +179,8 @@ All can be displayed in either HDR or SDR mode.
   image information, or run `xl-view --diagnostics` for a detailed report.
 - **Wrong output selected:** use `--output pq` or `--output sdr` to override
   automatic selection. If PQ output is unavailable, XL-View reports why.
-- **It won't start:** on Linux, confirm you are using a native Wayland session.
-  Also confirm that a working Vulkan driver is installed.
+- **It won't start:** update the graphics driver. On Linux, also make sure you
+  are in a native Wayland session and that a Vulkan driver is installed.
 - **More detail:** set `RUST_LOG=xl_view=debug` for debug logging to stderr.
 
 ## Architecture
@@ -205,6 +206,57 @@ reports belong in [Issues](https://github.com/andrinbr/xl-view/issues). This is
 a small open-source project, so please keep reports focused and include your
 operating system, display environment, GPU/driver, and `--diagnostics` output
 where relevant.
+
+## Privacy Policy
+
+XL-View works offline and doesn't send telemetry or personal data to its
+developers or third parties.
+
+XL-View reads images and their metadata locally. It doesn't modify, move, or
+delete your images. You can view image metadata in the info sidebar.
+XL-View relies on your operating system's security and access controls to
+protect local data.
+
+To speed up browsing, XL-View caches images in memory and may preload other
+supported images in the same folder. [Disabling the cache](#usage) also
+turns off automatic preloading.
+
+XL-View doesn't create its own log files. Its log and diagnostic output may
+contain file paths and system information. Depending on how XL-View is started,
+your system may record that output. Review the output before sharing it and
+remove any private information.
+
+Your operating system and the app store you use may collect data, such as
+installation statistics and crash reports, under their own privacy policies and
+settings.
+
+## Disclaimer
+
+XL-View is free of charge and, to the extent permitted by applicable law,
+provided "as is", without any warranty. There's no guarantee that it works
+correctly, suits your purpose, or doesn't infringe anyone's rights. Use it at
+your own risk. To the extent permitted by applicable law, the authors and
+contributors are not liable for any damage or loss caused by using it or being
+unable to use it, including lost data, damage to hardware or software, and
+financial loss. Nothing in this notice limits any liability that cannot be
+limited by law, such as liability for intent or gross negligence.
+
+- **Accuracy:** what you see depends on your display, operating system,
+  graphics drivers, and settings. Don't rely on XL-View alone for
+  color-critical or professional work.
+- **Brightness:** HDR images and the test pattern can be very bright on HDR
+  displays. Lower the exposure or display brightness if this is uncomfortable.
+- **Resources:** very large images can use a lot of memory and graphics
+  resources and may slow down your computer.
+- **Untrusted files:** opening files from unknown sources carries some risk.
+  Only open images you trust. XL-View may automatically preload other
+  supported images in the same folder.
+
+**Trademarks:** Linux is a registered trademark of Linus Torvalds. Windows and
+DirectX are trademarks of the Microsoft group of companies. macOS and Metal are
+trademarks of Apple Inc. Vulkan is a registered trademark of The Khronos Group
+Inc. XL-View is an independent project and is not affiliated with or endorsed
+by these trademark owners.
 
 ## License
 

@@ -1,6 +1,6 @@
 [package]
 name = "xl-view"
-version = "0.6.0"
+version = "0.7.0"
 authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -86,7 +86,6 @@ wgpu = { version = "30.0.2", default-features = false, features = [
     "dx12",
     "parking_lot",
     "std",
-    "vulkan",
     "wgsl",
 ] }
 

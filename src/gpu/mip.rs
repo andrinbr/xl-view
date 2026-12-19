@@ -163,6 +163,7 @@ impl LinearMipGenerator {
             "linear-light mip generator pipeline",
             &shader,
             TextureFormat::Rgba16Float,
+            &[],
         );
         Self { sampler, pipeline }
     }
@@ -284,7 +285,6 @@ mod tests {
     #[ignore = "requires a native GPU adapter for mip readback"]
     fn linear_mip_generation_preserves_light_and_premultiplied_alpha() {
         let (device, queue) = request_native_test_gpu(
-            crate::gpu::native_backends(),
             wgpu::Features::empty(),
             "mip readback test requires a native GPU adapter",
         );

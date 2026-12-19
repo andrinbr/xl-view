@@ -842,7 +842,6 @@ mod tests {
     #[ignore = "requires a native GPU adapter for viewport texture lifecycle"]
     fn viewport_resampler_rejects_stale_results_and_handles_failures() {
         let (device, _) = request_native_test_gpu(
-            crate::gpu::native_backends(),
             wgpu::Features::empty(),
             "resampling lifecycle test requires a native GPU adapter",
         );
@@ -943,7 +942,6 @@ mod tests {
     #[ignore = "requires a native GPU adapter for viewport texture lifecycle"]
     fn worker_disconnection_releases_a_retained_viewport_texture() {
         let (device, _) = request_native_test_gpu(
-            crate::gpu::native_backends(),
             wgpu::Features::empty(),
             "resampling lifecycle test requires a native GPU adapter",
         );

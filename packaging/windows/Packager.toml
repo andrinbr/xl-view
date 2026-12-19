@@ -2,7 +2,7 @@
 # fields such as the version in sync with Cargo.toml.
 name = "xl-view"
 product-name = "XL-View"
-version = "0.6.0"
+version = "0.7.0"
 identifier = "io.github.andrinbr.xl-view"
 description = "A minimalist HDR image viewer optimized for large images"
 authors = ["Andrin Brunner"]
@@ -20,10 +20,12 @@ file-associations = [
 ]
 
 # Keep these resources in sync with build-windows.ps1's portable license list.
+# Only the Setup adds the notices for its own NSIS components.
 resources = [
     { src = "../../LICENSE", target = "licenses/LICENSE" },
     { src = "../../COPYRIGHT", target = "licenses/COPYRIGHT" },
     { src = "../../docs/legal/THIRD-PARTY-LICENSES.html", target = "licenses/THIRD-PARTY-LICENSES.html" },
+    { src = "NSIS-INSTALLER-LICENSE.txt", target = "licenses/NSIS-INSTALLER-LICENSE.txt" },
 ]
 
 [nsis]

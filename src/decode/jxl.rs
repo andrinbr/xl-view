@@ -27,10 +27,10 @@ use crate::units::{mib_to_bytes, mib_to_usize_bytes, u64_from_usize, usize_from_
 
 use super::gain_map::{self, BaseImage, CaptureInput, GainMap};
 use super::{
-    CANONICAL_BYTES_PER_PIXEL, CanonicalPixel, CoarsePixel, DecodeError, DecodeLimits,
-    DecodeResult, DecodedImage, DecodedTileStore, HISTOGRAM_BINS, HISTOGRAM_BINS_PER_STOP,
-    HISTOGRAM_REFERENCE_WHITE_BIN, Histogram, ImageKey, ImageMetadata, LinearUnit, Rendition,
-    SourceColorEncoding, ToneMappingMetadata,
+    CANONICAL_BYTES_PER_PIXEL, CoarsePixel, DecodeError, DecodeLimits, DecodeResult, DecodedImage,
+    DecodedTileStore, HISTOGRAM_BINS, HISTOGRAM_BINS_PER_STOP, HISTOGRAM_REFERENCE_WHITE_BIN,
+    Histogram, ImageKey, ImageMetadata, LinearUnit, Rendition, SourceColorEncoding,
+    ToneMappingMetadata,
 };
 
 const CHUNK_PIXELS: usize = 65_536;
@@ -44,7 +44,13 @@ const EXIF_OFFSET_BYTES: usize = 4;
 // jxl clamps converted HLG output to this range before f16 storage.
 const HLG_SIGNAL_MIN: f32 = half::f16::from_f32_const(-0.074).to_f32_const();
 const HLG_SIGNAL_MAX: f32 = half::f16::from_f32_const(1.1).to_f32_const();
-// Conversion input and output: two RGB buffers.
+// Up to this alpha, lossy linear XYB pixels count toward the peak and the
+// histogram with their premultiplied color. Files encoded at cjxl distances
+// 1 and 3 needed no more.
+const NOISY_XYB_ALPHA: f32 = 0.1;
+// Conversion input and output: two RGB buffers. A `SampleTable` is not counted.
+// Conversions that have one need no input buffers, which are larger in total
+// except for tiny images.
 const CONVERSION_FLOATS_PER_PIXEL: usize = 6;
 // The conversion buffers plus a row of f64 preview accumulators per worker.
 const WORKER_SCRATCH_BYTES: usize = CHUNK_PIXELS * CONVERSION_FLOATS_PER_PIXEL * size_of::<f32>()
@@ -231,7 +237,8 @@ fn decode_input(
             )));
         }
     }
-    let opaque = info.extra_channels.is_empty();
+    // Opaque images are decoded and stored without alpha.
+    let channels = if info.extra_channels.is_empty() { 3 } else { 4 };
     let identity_orientation = info.orientation == Orientation::Identity;
     let associated_alpha = info
         .extra_channels
@@ -239,29 +246,27 @@ fn decode_input(
         .is_some_and(|channel| channel.alpha_associated);
     let mut metadata = source_metadata(info, embedded_profile);
     let source = SourceCalibration::from_header(info, embedded_profile)?;
-    if associated_alpha
-        && (source.xyb
-            || embedded_profile.channels() != 3
-            || matches!(
-                source.dynamic_range,
-                SourceDynamicRange::Pq | SourceDynamicRange::Hlg
-            ))
-    {
-        return Err(DecodeError::UnsupportedAssociatedAlphaEncoding);
-    }
-    let image_bytes = validate_image_memory(width, height, limits, maximum_retained_bytes)?;
-    let gain_map_budget = gain_map_budget(limits, image_bytes);
-    input.set_budget(gain_map_budget);
     let extra_count = info.extra_channels.len();
+    let pixel_format = if channels == 3 {
+        JxlPixelFormat::rgb_f16(extra_count)
+    } else {
+        JxlPixelFormat::rgba_f16(extra_count)
+    };
     decoder
-        .set_pixel_format(JxlPixelFormat::rgba_f16(extra_count))
+        .set_pixel_format(pixel_format)
         .map_err(|error| decoder_error(error, limits))?;
     let output_profile = decoder
         .output_color_profile()
         .expect("output profile follows BasicInfo");
+    let in_embedded_encoding = Some(output_profile) == decoder.embedded_color_profile();
+    let alpha_mode = alpha_mode(associated_alpha, source, in_embedded_encoding)?;
+    let image_bytes =
+        validate_image_memory(width, height, channels, limits, maximum_retained_bytes)?;
+    let gain_map_budget = gain_map_budget(limits, image_bytes);
+    input.set_budget(gain_map_budget);
     let mut conversion = ColorConversion::new(
         output_profile,
-        associated_alpha,
+        alpha_mode,
         source.dynamic_range,
         source.intensity,
     )?;
@@ -269,8 +274,7 @@ fn decode_input(
     // reconstruction overshoot would reach SDR gamut mapping as fake color.
     // XYB sources with an ICC profile decode to linear sRGB instead, where
     // negative values can be real wide-gamut color.
-    conversion.clamp_to_nominal_range =
-        !source.float_samples && Some(output_profile) == decoder.embedded_color_profile();
+    conversion.clamp_to_nominal_range = !source.float_samples && in_embedded_encoding;
     let mut base = BaseImage {
         width,
         height,
@@ -279,7 +283,8 @@ fn decode_input(
         identity_orientation,
         animated: false,
     };
-    let (pixels, has_more_frames) = decode_frame(&mut decoder, input, width, height, limits)?;
+    let (samples, has_more_frames) =
+        decode_frame(&mut decoder, input, width, height, channels, limits)?;
     // Trailing boxes come first: a gain map may follow the codestream, and
     // conversion overwrites the pixels it applies to. This also releases the
     // main decoder before the gain map is decoded.
@@ -294,10 +299,10 @@ fn decode_input(
     let (gain_map, gain_map_status) =
         gain_map::prepare(capture, &base, gain_map_budget, limits, rendition);
     let calibrated = calibrate_and_convert(
-        pixels,
+        samples,
         width,
         height,
-        opaque,
+        channels,
         conversion,
         source,
         gain_map.as_ref(),
@@ -319,16 +324,51 @@ fn decode_input(
     }))
 }
 
+/// How decoded color relates to alpha.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AlphaMode {
+    /// Opaque or straight alpha.
+    Straight,
+    /// Color premultiplied in the embedded encoding.
+    Associated,
+    /// Premultiplied lossy XYB with an SDR transfer.
+    AssociatedXybSdr,
+    /// Premultiplied lossy XYB in linear light.
+    AssociatedXybLinear,
+}
+
+/// Associated alpha premultiplies color in the embedded encoding, so only
+/// output in that encoding can be unpremultiplied. XYB with an ICC profile
+/// or non-D65 grayscale decodes to a linear fallback instead. In lossy XYB
+/// PQ and HLG, codec noise divided by a small alpha becomes a bright fringe
+/// along soft edges.
+fn alpha_mode(
+    associated: bool,
+    source: SourceCalibration,
+    in_embedded_encoding: bool,
+) -> Result<AlphaMode, DecodeError> {
+    if !associated {
+        return Ok(AlphaMode::Straight);
+    }
+    match (in_embedded_encoding, source.xyb, source.dynamic_range) {
+        (true, false, _) => Ok(AlphaMode::Associated),
+        (true, true, SourceDynamicRange::Sdr) => Ok(AlphaMode::AssociatedXybSdr),
+        (true, true, SourceDynamicRange::Linear) => Ok(AlphaMode::AssociatedXybLinear),
+        _ => Err(DecodeError::UnsupportedAssociatedAlphaEncoding),
+    }
+}
+
 /// Checks that the decoded image and its conversion scratch fit the memory
 /// ceiling, and that a prefetched image fits `maximum_retained_bytes`.
 /// Returns the bytes the image and its scratch need together.
 fn validate_image_memory(
     width: u32,
     height: u32,
+    channels: usize,
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
 ) -> Result<u64, DecodeError> {
-    let required = estimated_memory_cost_bytes(width, height)?;
+    let required = estimated_memory_cost_bytes(width, height, channels)?;
     let required_with_scratch = required
         .checked_add(estimated_conversion_scratch_bytes(width, height)?)
         .ok_or(DecodeError::SizeOverflow)?;
@@ -350,25 +390,27 @@ fn gain_map_budget(limits: DecodeLimits, image_bytes: u64) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Decodes the first displayable frame into a new canonical buffer. Also
-/// returns whether more frames follow.
+/// Decodes the first displayable frame into a new canonical buffer with the
+/// `channels` of the decoder's pixel format. Also returns whether more frames
+/// follow.
 fn decode_frame(
     decoder: &mut JxlDecoder,
     input: &mut impl JxlBitstreamInput,
     width: u32,
     height: u32,
+    channels: usize,
     limits: DecodeLimits,
-) -> Result<(Vec<CanonicalPixel>, bool), DecodeError> {
-    let mut pixels = allocate_vec::<CanonicalPixel>(checked_pixel_count(width, height)?, true)?;
+) -> Result<(Vec<u16>, bool), DecodeError> {
+    let mut samples = allocate_vec::<u16>(checked_pixel_count(width, height)? * channels, true)?;
     // Coalescing processes hidden/reference frames internally before this frame.
     expect_event(advance(decoder, input, None, limits)?, Event::FrameHeader)?;
     let mut buffers = [JxlOutputBuffer::new(
-        bytemuck::cast_slice_mut(&mut pixels),
+        bytemuck::cast_slice_mut(&mut samples),
         usize_from_u32(height),
-        usize_from_u32(width) * CANONICAL_BYTES_PER_PIXEL,
+        usize_from_u32(width) * channels * size_of::<u16>(),
     )];
     match advance(decoder, input, Some(&mut buffers), limits)? {
-        Event::FrameComplete { has_more_frames } => Ok((pixels, has_more_frames)),
+        Event::FrameComplete { has_more_frames } => Ok((samples, has_more_frames)),
         event => Err(unexpected_event(event)),
     }
 }
@@ -447,6 +489,10 @@ fn allocate_vec<T: Default>(count: usize, canonical: bool) -> Result<Vec<T>, Dec
 
 fn profile_error(error: impl std::fmt::Display) -> DecodeError {
     DecodeError::UnsupportedColorProfile(error.to_string())
+}
+
+fn unsupported_range() -> DecodeError {
+    profile_error("extended-range samples with a range-limited ICC profile are not supported")
 }
 
 pub(super) fn working_profile() -> JxlColorProfile {
@@ -540,10 +586,29 @@ fn output_processing(
     })
 }
 
+/// What a color transform applies to unpacked samples before its matrix.
+#[derive(Clone, Copy, PartialEq)]
+enum SourceCurve {
+    /// Nothing. Unpacked samples are already linear.
+    Linear,
+    /// One curve for all channels.
+    Shared,
+    /// Different curves per channel, or a transform that is not a curve
+    /// followed by a matrix.
+    Other,
+}
+
+/// The linear value of each f16 bit pattern.
+type SampleTable = Box<[f32; 1 << 16]>;
+
 struct ColorConversion {
     transform: Option<Arc<TransformF32Executor>>,
+    /// The rows of the matrix from linear source RGB to working-space RGB. Gray
+    /// expands its first channel.
+    matrix: [[f32; 3]; 3],
+    curve: SourceCurve,
     gray: bool,
-    associated: bool,
+    alpha: AlphaMode,
     inverse_transfer: InverseTransfer,
     scale: f32,
     hlg_gamma: Option<f32>,
@@ -555,7 +620,7 @@ impl ColorConversion {
     #[expect(clippy::cast_possible_truncation)] // JXL intensity is f32 metadata.
     fn new(
         profile: &JxlColorProfile,
-        associated: bool,
+        alpha: AlphaMode,
         source_dynamic_range: SourceDynamicRange,
         intensity: SourceIntensityTarget,
     ) -> Result<Self, DecodeError> {
@@ -575,6 +640,8 @@ impl ColorConversion {
         let gray = source.channels() == 1;
         let mut bounded_below = false;
         let mut bounded_above = false;
+        let mut matrix = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let mut curve = SourceCurve::Linear;
         let transform = if source.same_color_encoding(&target) {
             None
         } else {
@@ -600,6 +667,23 @@ impl ColorConversion {
                 || source.lut_a_to_b_saturation.is_some();
             bounded_below = lut;
             bounded_above = lut;
+            matrix = if gray {
+                [[1.0, 0.0, 0.0]; 3]
+            } else {
+                source.transform_matrix(&target).to_f32().v
+            };
+            let same_curves =
+                source.red_trc == source.green_trc && source.green_trc == source.blue_trc;
+            curve = if inverse_transfer != InverseTransfer::None
+                || profile.transfer_function() == Some(&JxlTransferFunction::Linear)
+            {
+                SourceCurve::Linear
+            } else if !lut && source.pcs == DataColorSpace::Xyz && (gray || same_curves) {
+                SourceCurve::Shared
+            } else {
+                // moxcms does not use `matrix` with LUTs or a Lab connection space.
+                SourceCurve::Other
+            };
             Some(
                 source
                     .create_transform_f32(
@@ -623,8 +707,10 @@ impl ColorConversion {
         }
         Ok(Self {
             transform,
+            matrix,
+            curve,
             gray,
-            associated,
+            alpha,
             inverse_transfer,
             scale,
             hlg_gamma,
@@ -637,33 +723,88 @@ impl ColorConversion {
         if self.gray { 1 } else { 3 }
     }
 
+    /// Whether `transform` can convert an unpacked sample.
+    fn supports(&self, value: f32) -> bool {
+        self.input_range
+            .as_ref()
+            .is_none_or(|range| value.is_finite() && range.contains(&value))
+    }
+
+    /// Evaluates `unpack` and the source curve once for every f16 value, which
+    /// is much faster than evaluating them for every sample of an image. NaN
+    /// marks values that the profile does not support. `None` if a sample's
+    /// linear value depends on more than the sample itself.
+    fn sample_table(&self) -> Result<Option<SampleTable>, DecodeError> {
+        if self.alpha != AlphaMode::Straight || self.curve == SourceCurve::Other {
+            return Ok(None);
+        }
+        let curve_transform = self
+            .transform
+            .as_ref()
+            .filter(|_| self.curve == SourceCurve::Shared);
+        // The transform only exposes the curve together with the matrix. The
+        // matrix scales a neutral color by the sum of its row, which is about 1.
+        let neutral_scale = self.matrix[0].iter().sum::<f32>();
+        let table = (0..=u16::MAX)
+            .into_par_iter()
+            .map(|bits| {
+                let value = self.unpack(&[bits], 0);
+                if !self.supports(value) {
+                    return Ok(f32::NAN);
+                }
+                let Some(transform) = curve_transform else {
+                    return Ok(value);
+                };
+                let mut rgb = [0.0; 3];
+                transform
+                    .transform(&[value; 3][..self.input_channels()], &mut rgb)
+                    .map_err(profile_error)?;
+                Ok(rgb[0] / neutral_scale)
+            })
+            .collect::<Result<Vec<_>, DecodeError>>()?;
+        Ok(Some(table.try_into().expect("one value per bit pattern")))
+    }
+
     // Writes one chunk of source samples as normalized working-space RGB.
+    // `table` is the conversion's own `sample_table`. `input` is only used
+    // without it.
     fn convert_chunk(
         &self,
-        chunk: &[CanonicalPixel],
+        chunk: &[u16],
+        channels: usize,
+        table: Option<&SampleTable>,
         input: &mut [f32],
         output: &mut [f32],
     ) -> Result<(), DecodeError> {
-        let channels = self.input_channels();
-        let input = &mut input[..chunk.len() * channels];
-        for (pixel, samples) in chunk.iter().zip(input.chunks_exact_mut(channels)) {
-            for (channel, value) in samples.iter_mut().enumerate() {
-                *value = self.unpack(*pixel, channel);
+        let pixels = chunk.chunks_exact(channels);
+        if let Some(table) = table {
+            for (pixel, rgb) in pixels.zip(output.as_chunks_mut::<3>().0) {
+                let [red, green, blue] =
+                    [pixel[0], pixel[1], pixel[2]].map(|bits| table[usize::from(bits)]);
+                *rgb = self
+                    .matrix
+                    .map(|row| red * row[0] + green * row[1] + blue * row[2]);
             }
-        }
-        if let Some(range) = &self.input_range
-            && input
-                .iter()
-                .any(|value| !value.is_finite() || !range.contains(value))
-        {
-            return Err(profile_error(
-                "extended-range samples with a range-limited ICC profile are not supported",
-            ));
-        }
-        if let Some(transform) = &self.transform {
-            transform.transform(input, output).map_err(profile_error)?;
+            // The matrix spreads the table's NaN marks to whole pixels.
+            if self.input_range.is_some() && output.iter().any(|value| value.is_nan()) {
+                return Err(unsupported_range());
+            }
         } else {
-            output.copy_from_slice(input);
+            let input_channels = self.input_channels();
+            let input = &mut input[..pixels.len() * input_channels];
+            for (pixel, samples) in pixels.zip(input.chunks_exact_mut(input_channels)) {
+                for (channel, value) in samples.iter_mut().enumerate() {
+                    *value = self.unpack(pixel, channel);
+                }
+            }
+            if !input.iter().all(|value| self.supports(*value)) {
+                return Err(unsupported_range());
+            }
+            if let Some(transform) = &self.transform {
+                transform.transform(input, output).map_err(profile_error)?;
+            } else {
+                output.copy_from_slice(input);
+            }
         }
         for rgb in output.as_chunks_mut::<3>().0 {
             self.normalize(rgb);
@@ -671,15 +812,24 @@ impl ColorConversion {
         Ok(())
     }
 
-    fn unpack(&self, pixel: CanonicalPixel, channel: usize) -> f32 {
+    fn unpack(&self, pixel: &[u16], channel: usize) -> f32 {
         let mut value = half::f16::from_bits(pixel[channel]).to_f32();
+        let alpha = if self.alpha == AlphaMode::Straight {
+            1.0
+        } else {
+            finite_alpha(half::f16::from_bits(pixel[3]).to_f32())
+        };
         // The nominal range bounds stored samples. Unpremultiplication can
-        // recover valid above-white color even from integer samples.
-        if self.clamp_to_nominal_range {
+        // recover valid above-white color even from integer samples. In lossy
+        // XYB with an SDR transfer, color above its alpha is codec noise
+        // instead, which linearization would turn into bright speckles along
+        // soft edges. This bound also cuts off the extended range of floats.
+        if self.alpha == AlphaMode::AssociatedXybSdr {
+            value = value.clamp(0.0, alpha);
+        } else if self.clamp_to_nominal_range {
             value = value.clamp(0.0, 1.0);
         }
-        if self.associated {
-            let alpha = finite_alpha(half::f16::from_bits(pixel[3]).to_f32());
+        if self.alpha != AlphaMode::Straight {
             value = if alpha > 0.0 { value / alpha } else { 0.0 };
         }
         // jxl clamps only converted XYB output. Original-profile float
@@ -692,48 +842,41 @@ impl ColorConversion {
         }
     }
 
-    // Only linear RGB uses this matrix probe. Grayscale luminance is
-    // channel zero. RGB weights are the Y row of source -> linear BT.2020.
-    fn maximum_luminance(&self, pixels: &[CanonicalPixel]) -> Result<f32, DecodeError> {
-        let weights = if self.gray {
-            [1.0, 0.0, 0.0]
-        } else if let Some(transform) = &self.transform {
-            let mut columns = [0.0; 9];
-            transform
-                .transform(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], &mut columns)
-                .map_err(profile_error)?;
-            std::array::from_fn(|channel| bt2020_luminance(&columns[channel * 3..channel * 3 + 3]))
-        } else {
-            BT2020_LUMA_F32
-        };
-        let channels = self.input_channels();
-        Ok(pixels
-            .par_iter()
+    // The weights are the Y row of source -> linear BT.2020.
+    fn maximum_luminance(&self, samples: &[u16], channels: usize) -> f32 {
+        let weights: [f32; 3] =
+            std::array::from_fn(|channel| bt2020_luminance(&self.matrix.map(|row| row[channel])));
+        samples
+            .par_chunks_exact(channels)
             .map(|pixel| {
-                let rgba = pixel.map(|value| half::f16::from_bits(value).to_f32());
+                // Opaque pixels have no alpha sample and keep the 1.
+                let mut rgba = [1.0; 4];
+                for (value, bits) in rgba.iter_mut().zip(pixel) {
+                    *value = half::f16::from_bits(*bits).to_f32();
+                }
+                let color = &rgba[..self.input_channels()];
                 // Fully transparent pixels never count, in either alpha mode,
                 // as in the measurements of `convert_band`. Color under
                 // alpha 0 is invisible and can be arbitrary, so it must not
-                // change the brightness of the visible image. Opaque images
-                // decode with alpha 1.0.
+                // change the brightness of the visible image.
                 if !rgba[3].is_finite()
                     || rgba[3] <= 0.0
-                    || rgba[..channels].iter().any(|value| !value.is_finite())
+                    || color.iter().any(|value| !value.is_finite())
                 {
                     return 0.0;
                 }
-                let alpha = if self.associated {
-                    finite_alpha(rgba[3])
-                } else {
+                let alpha = if self.alpha == AlphaMode::Straight {
                     1.0
+                } else {
+                    finite_alpha(rgba[3])
                 };
-                rgba[..channels]
+                color
                     .iter()
                     .zip(weights)
                     .map(|(value, weight)| value / alpha * weight)
                     .sum::<f32>()
             })
-            .reduce(|| 0.0, f32::max))
+            .reduce(|| 0.0, f32::max)
     }
 
     fn normalize(&self, rgb: &mut [f32]) {
@@ -796,10 +939,7 @@ impl SourceCalibration {
 
     // Only non-XYB float sources with an explicit target call `maximum_luminance`.
     #[expect(clippy::cast_possible_truncation)] // Metadata originated as f32.
-    fn linear_unit(
-        self,
-        maximum_luminance: impl FnOnce() -> Result<f32, DecodeError>,
-    ) -> Result<LinearUnit, DecodeError> {
+    fn linear_unit(self, maximum_luminance: impl FnOnce() -> f32) -> LinearUnit {
         let target = self.intensity.nits() as f32;
         let nits = if self.default_target() {
             // Uncalibrated: relative, like gamma-encoded SDR.
@@ -809,12 +949,12 @@ impl SourceCalibration {
             target
         } else {
             // For original-profile floats the target only bounds luminance.
-            target / maximum_luminance()?.max(1.0)
+            target / maximum_luminance().max(1.0)
         };
-        Ok(LinearUnit {
+        LinearUnit {
             nits,
             assumed: self.default_target(),
-        })
+        }
     }
 
     fn hdr_source(self, source_peak: SourceIntensityTarget) -> bool {
@@ -915,22 +1055,22 @@ struct CalibratedImage {
 // Linear calibration needs the decoded samples, and the measured peak exists
 // only after conversion. A gain map reconstructs the other rendition on the way.
 fn calibrate_and_convert(
-    pixels: Vec<CanonicalPixel>,
+    samples: Vec<u16>,
     width: u32,
     height: u32,
-    opaque: bool,
+    channels: usize,
     mut conversion: ColorConversion,
     source: SourceCalibration,
     gain_map: Option<&GainMap>,
 ) -> Result<CalibratedImage, DecodeError> {
     let linear_unit = if source.dynamic_range == SourceDynamicRange::Linear {
-        let unit = source.linear_unit(|| conversion.maximum_luminance(&pixels))?;
+        let unit = source.linear_unit(|| conversion.maximum_luminance(&samples, channels));
         conversion.scale = unit.nits / HDR_REFERENCE_WHITE_NITS;
         Some(unit)
     } else {
         None
     };
-    let (store, stats) = convert_pixels(pixels, width, height, opaque, &conversion, gain_map)?;
+    let (store, stats) = convert_pixels(samples, width, height, channels, &conversion, gain_map)?;
     // An SDR image is presented at reference white and makes no HDR claim,
     // also when a gain map reconstructs it from an HDR base. Lossy overshoot
     // above white then clips as in any SDR image, and tone mapping leaves the
@@ -1041,10 +1181,10 @@ fn histogram_bin_end(bin: usize) -> f32 {
 }
 
 fn convert_pixels(
-    mut pixels: Vec<CanonicalPixel>,
+    mut samples: Vec<u16>,
     width: u32,
     height: u32,
-    opaque: bool,
+    channels: usize,
     conversion: &ColorConversion,
     gain_map: Option<&GainMap>,
 ) -> Result<(DecodedTileStore, PixelStats), DecodeError> {
@@ -1061,66 +1201,91 @@ fn convert_pixels(
     let band_pixels = rows_per_worker
         .checked_mul(usize_from_u32(width))
         .ok_or(DecodeError::SizeOverflow)?;
-    let stats = pixels
-        .par_chunks_mut(band_pixels)
+    let table = conversion.sample_table()?;
+    let stats = samples
+        .par_chunks_mut(band_pixels * channels)
         .zip(preview.par_chunks_mut(coarse_rows_per_worker * usize_from_u32(coarse_width)))
         .enumerate()
-        .map(|(band, (pixels, preview))| {
+        .map(|(band, (samples, preview))| {
+            let preview = BandPreview::new(preview, width, downsample, channels == 3)?;
             let gain_map = gain_map.map(|gain_map| (gain_map, band * band_pixels));
             convert_band(
-                pixels, preview, width, downsample, opaque, conversion, gain_map,
+                samples,
+                channels,
+                preview,
+                conversion,
+                table.as_ref(),
+                gain_map,
             )
         })
         .try_reduce(|| PixelStats::EMPTY, |left, right| Ok(left.merge(&right)))?;
-    Ok((
-        DecodedTileStore::new(
-            width,
-            height,
-            coarse_width,
-            coarse_height,
-            downsample,
-            preview,
-            pixels,
-        ),
-        stats,
-    ))
+    let store = DecodedTileStore {
+        samples,
+        channels,
+        width,
+        height,
+        coarse_width,
+        coarse_height,
+        coarse_downsample: downsample,
+        coarse_pixels: preview,
+    };
+    Ok((store, stats))
 }
 
 // `gain_map` carries the index of the band's first pixel within the image.
 fn convert_band(
-    pixels: &mut [CanonicalPixel],
-    preview: &mut [CoarsePixel],
-    width: u32,
-    downsample: u32,
-    opaque: bool,
+    samples: &mut [u16],
+    channels: usize,
+    mut preview: BandPreview,
     conversion: &ColorConversion,
+    table: Option<&SampleTable>,
     gain_map: Option<(&GainMap, usize)>,
 ) -> Result<PixelStats, DecodeError> {
-    let rows = pixels.len() / usize_from_u32(width);
-    let scratch_pixels = pixels.len().min(CHUNK_PIXELS);
-    let mut input = allocate_vec::<f32>(scratch_pixels * conversion.input_channels(), false)?;
+    let band_pixels = samples.len() / channels;
+    let rows = band_pixels / preview.width;
+    let scratch_pixels = band_pixels.min(CHUNK_PIXELS);
+    let input_samples = if table.is_some() {
+        0
+    } else {
+        scratch_pixels * conversion.input_channels()
+    };
+    let mut input = allocate_vec::<f32>(input_samples, false)?;
     let mut output = allocate_vec::<f32>(scratch_pixels * 3, false)?;
-    let mut preview = BandPreview::new(preview, width, downsample, opaque)?;
     let mut stats = PixelStats::EMPTY;
-    for (chunk_index, chunk) in pixels.chunks_mut(CHUNK_PIXELS).enumerate() {
-        let output = &mut output[..chunk.len() * 3];
-        conversion.convert_chunk(chunk, &mut input, output)?;
+    // Unpremultiplied lossy XYB color under a small alpha can be amplified
+    // codec noise, which would raise the peak and with it the tone mapping of
+    // the whole image. In linear light, premultiplying again cancels it, so
+    // such pixels count with the color they show over black.
+    let noisy_alpha = if conversion.alpha == AlphaMode::AssociatedXybLinear {
+        NOISY_XYB_ALPHA
+    } else {
+        0.0
+    };
+    for (chunk_index, chunk) in samples.chunks_mut(CHUNK_PIXELS * channels).enumerate() {
+        let output = &mut output[..chunk.len() / channels * 3];
+        conversion.convert_chunk(chunk, channels, table, &mut input, output)?;
         if let Some((gain_map, first_pixel)) = gain_map {
             gain_map.apply(output, first_pixel + chunk_index * CHUNK_PIXELS);
         }
-        for (index, (pixel, rgb)) in chunk.iter_mut().zip(output.as_chunks::<3>().0).enumerate() {
-            let alpha = if opaque {
-                1.0
-            } else {
-                finite_alpha(half::f16::from_bits(pixel[3]).to_f32())
-            };
+        for (index, (pixel, rgb)) in chunk
+            .chunks_exact_mut(channels)
+            .zip(output.as_chunks::<3>().0)
+            .enumerate()
+        {
+            let alpha = pixel.get(3).map_or(1.0, |bits| {
+                finite_alpha(half::f16::from_bits(*bits).to_f32())
+            });
             // Like the calibration in `maximum_luminance`, only visible
             // pixels count.
             if alpha > 0.0 {
-                stats.add(rgb);
+                if alpha <= noisy_alpha {
+                    stats.add(&premultiply(rgb, alpha));
+                } else {
+                    stats.add(rgb);
+                }
             }
             preview.add(chunk_index * CHUNK_PIXELS + index, rgb, alpha);
-            *pixel = pack_premultiplied(rgb, alpha)?;
+            pack_premultiplied(pixel, rgb, alpha)?;
         }
     }
     preview.finish(rows);
@@ -1136,14 +1301,17 @@ fn premultiply(rgb: &[f32], alpha: f32) -> [f32; 3] {
     }
 }
 
-fn pack_premultiplied(rgb: &[f32], alpha: f32) -> Result<CanonicalPixel, DecodeError> {
-    let [red, green, blue] = premultiply(rgb, alpha).map(half::f16::from_f32);
-    let pixel = [red, green, blue, half::f16::from_f32(alpha)];
-    if pixel.iter().all(|value| value.is_finite()) {
-        Ok(pixel.map(half::f16::to_bits))
-    } else {
-        Err(DecodeError::NonFiniteOutput)
+// An opaque pixel has three samples, so the zip leaves out its alpha.
+fn pack_premultiplied(pixel: &mut [u16], rgb: &[f32], alpha: f32) -> Result<(), DecodeError> {
+    let [red, green, blue] = premultiply(rgb, alpha);
+    for (sample, value) in pixel.iter_mut().zip([red, green, blue, alpha]) {
+        let value = half::f16::from_f32(value);
+        if !value.is_finite() {
+            return Err(DecodeError::NonFiniteOutput);
+        }
+        *sample = value.to_bits();
     }
+    Ok(())
 }
 
 // Builds one band's coarse preview while its pixels are converted.
@@ -1253,10 +1421,14 @@ fn finite_alpha(alpha: f32) -> f32 {
     }
 }
 
-fn estimated_memory_cost_bytes(width: u32, height: u32) -> Result<u64, DecodeError> {
+fn estimated_memory_cost_bytes(
+    width: u32,
+    height: u32,
+    channels: usize,
+) -> Result<u64, DecodeError> {
     let canonical = u64::from(width)
         .checked_mul(u64::from(height))
-        .and_then(|pixels| pixels.checked_mul(u64_from_usize(CANONICAL_BYTES_PER_PIXEL)))
+        .and_then(|pixels| pixels.checked_mul(u64_from_usize(channels * size_of::<u16>())))
         .ok_or(DecodeError::SizeOverflow)?;
     let downsample = coarse_downsample(width, height);
     canonical

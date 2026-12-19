@@ -2,6 +2,7 @@
 #![expect(clippy::float_cmp)]
 
 use super::*;
+use crate::decode::CanonicalPixel;
 use crate::test_utils::fixture_path;
 
 fn limits() -> DecodeLimits {
@@ -24,10 +25,10 @@ fn checked_dimensions_and_bounded_memory_cover_adversarial_geometry() {
         (1, u32::MAX),
         (28_000, 7_143),
     ] {
-        let retained = estimated_memory_cost_bytes(width, height).unwrap();
+        let retained = estimated_memory_cost_bytes(width, height, 3).unwrap();
         let scratch = estimated_conversion_scratch_bytes(width, height).unwrap();
         assert!(scratch <= MAX_SCRATCH_BYTES as u64);
-        assert!(retained >= u64::from(width) * u64::from(height) * 8);
+        assert!(retained >= u64::from(width) * u64::from(height) * 6);
         assert!(matches!(
             validate_output_memory(retained + scratch, limits()),
             Err(DecodeError::OutputMemoryLimit { .. })
@@ -76,7 +77,7 @@ fn decoder_handles_short_reads_and_rejects_prefetch_before_frame_decoding() {
     assert_eq!((decoded.width, decoded.height), (1_024, 1_024));
     assert!(input.reads > 1);
     assert_eq!(
-        estimated_memory_cost_bytes(decoded.width, decoded.height).unwrap(),
+        estimated_memory_cost_bytes(decoded.width, decoded.height, 3).unwrap(),
         decoded.memory_cost_bytes as u64
     );
     let mut input = ChunkedInput {
@@ -123,19 +124,18 @@ fn in_place_conversion_averages_straight_alpha_across_chunks() {
     }
     let conversion = ColorConversion::new(
         &working_profile(),
-        false,
+        AlphaMode::Straight,
         SourceDynamicRange::Sdr,
         SourceIntensityTarget::from_jxl_metadata(1_000.0),
     )
     .unwrap();
     let mut preview = vec![[0.0; 4]; sums.len()];
     convert_band(
-        &mut pixels,
-        &mut preview,
-        width,
-        downsample,
-        false,
+        pixels.as_flattened_mut(),
+        4,
+        BandPreview::new(&mut preview, width, downsample, false).unwrap(),
         &conversion,
+        conversion.sample_table().unwrap().as_ref(),
         None,
     )
     .unwrap();
@@ -159,13 +159,13 @@ fn matrix_profiles_preserve_negative_and_above_white_values() {
         });
         let conversion = ColorConversion::new(
             &profile,
-            false,
+            AlphaMode::Straight,
             SourceDynamicRange::Sdr,
             SourceIntensityTarget::from_jxl_metadata(1_000.0),
         )
         .unwrap();
         assert!(conversion.transform.is_some());
-        let pixels = vec![
+        let pixels: Vec<_> = vec![
             [-0.25, -0.25, -0.25, 1.0],
             [2.0, 2.0, 2.0, 1.0],
             [0.25, 0.1, 0.5, 1.0],
@@ -175,7 +175,7 @@ fn matrix_profiles_preserve_negative_and_above_white_values() {
         .into_iter()
         .map(|p: [f32; 4]| p.map(half::f16::from_f32).map(half::f16::to_bits))
         .collect();
-        let (store, _) = convert_pixels(pixels, 5, 1, true, &conversion, None).unwrap();
+        let (store, _) = convert_rgba(&pixels, 5, 1, &conversion).unwrap();
         for value in &store.coarse_pixels()[..3] {
             assert!((*value + 0.25).abs() < 0.0001);
         }
@@ -193,20 +193,23 @@ fn matrix_profiles_preserve_negative_and_above_white_values() {
 
 #[test]
 fn nominal_sample_clamping_precedes_unpremultiplication() {
-    for (associated, expected) in [(false, [0.0, 1.0, 0.25, 0.5]), (true, [0.0, 2.0, 0.5, 0.5])] {
-        let mut conversion = linear_conversion(&working_profile(), associated);
-        conversion.clamp_to_nominal_range = true;
+    // (alpha mode, integer samples, straight working pixel)
+    for (alpha, integer, expected) in [
+        (AlphaMode::Straight, true, [0.0, 1.0, 0.25, 0.5]),
+        (AlphaMode::Associated, true, [0.0, 2.0, 0.5, 0.5]),
+        (AlphaMode::AssociatedXybLinear, true, [0.0, 2.0, 0.5, 0.5]),
+        (AlphaMode::AssociatedXybSdr, true, [0.0, 1.0, 0.5, 0.5]),
+        (AlphaMode::AssociatedXybSdr, false, [0.0, 1.0, 0.5, 0.5]),
+    ] {
+        let mut conversion = linear_conversion(&working_profile(), false);
+        conversion.alpha = alpha;
+        conversion.clamp_to_nominal_range = integer;
         // Lossy integer reconstruction overshoots both bounds. Only the stored
-        // samples are bounded. Recovering straight color can exceed white.
-        let (store, _) = convert_pixels(
-            vec![packed([-0.25, 1.25, 0.25, 0.5])],
-            1,
-            1,
-            false,
-            &conversion,
-            None,
-        )
-        .unwrap();
+        // samples are bounded. Recovering straight color can exceed white,
+        // except in lossy XYB with an SDR transfer, also from floats. There,
+        // color above alpha is codec noise.
+        let (store, _) =
+            convert_rgba(&[packed([-0.25, 1.25, 0.25, 0.5])], 1, 1, &conversion).unwrap();
         assert_eq!(store.coarse_pixels(), expected);
     }
 }
@@ -218,10 +221,10 @@ fn integer_associated_alpha_preserves_above_white_color() {
     // Nominal 8-bit samples can exceed alpha and recover above-white color.
     let pixel = packed([192_u8, 128, 64, 128].map(|value| f32::from(value) / 255.0));
     let image = calibrate_and_convert(
-        vec![pixel],
+        pixel.to_vec(),
         1,
         1,
-        false,
+        4,
         conversion,
         linear_source(255.0, false, false),
         None,
@@ -249,7 +252,7 @@ fn rendering_intent_and_unsupported_profiles_are_explicit() {
     assert!(matches!(
         ColorConversion::new(
             &JxlColorProfile::Icc(vec![0; 128]),
-            false,
+            AlphaMode::Straight,
             SourceDynamicRange::Sdr,
             SourceIntensityTarget::from_jxl_metadata(1_000.0)
         ),
@@ -318,7 +321,7 @@ fn gray_matrix_transform_preserves_supported_extended_values() {
     });
     let conversion = ColorConversion::new(
         &profile,
-        false,
+        AlphaMode::Straight,
         SourceDynamicRange::Sdr,
         SourceIntensityTarget::from_jxl_metadata(1_000.0),
     )
@@ -329,9 +332,24 @@ fn gray_matrix_transform_preserves_supported_extended_values() {
             .map(half::f16::from_f32)
             .map(half::f16::to_bits)
     });
-    let (store, _) = convert_pixels(pixels.to_vec(), 2, 1, true, &conversion, None).unwrap();
+    let (store, _) = convert_rgba(&pixels, 2, 1, &conversion).unwrap();
     assert!(store.coarse_pixels()[0] < -0.24);
     assert!(store.coarse_pixels()[4] > 1.99);
+    // Associated gray is unpremultiplied from channel zero, then expanded.
+    let associated = ColorConversion::new(
+        &profile,
+        AlphaMode::Associated,
+        SourceDynamicRange::Sdr,
+        SourceIntensityTarget::from_jxl_metadata(1_000.0),
+    )
+    .unwrap();
+    let pixels = vec![packed([1.0, 9.0, 9.0, 0.5])];
+    let (store, _) = convert_rgba(&pixels, 1, 1, &associated).unwrap();
+    assert!(
+        store.coarse_pixels()[..3]
+            .iter()
+            .all(|value| (value - 2.0).abs() < 0.01)
+    );
     assert_eq!(
         hlg_inverse_oetf(-0.05).to_bits(),
         (-hlg_inverse_oetf(0.05)).to_bits()
@@ -342,15 +360,116 @@ fn gray_matrix_transform_preserves_supported_extended_values() {
 fn publication_keeps_the_decoders_canonical_allocation() {
     let conversion = ColorConversion::new(
         &working_profile(),
-        false,
+        AlphaMode::Straight,
         SourceDynamicRange::Sdr,
         SourceIntensityTarget::from_jxl_metadata(1_000.0),
     )
     .unwrap();
-    let pixels = vec![[half::f16::ONE.to_bits(); 4]; 2];
-    let address = pixels.as_ptr();
-    let (store, _) = convert_pixels(pixels, 2, 1, true, &conversion, None).unwrap();
-    assert_eq!(address, store.pixels.as_ptr());
+    let samples = vec![half::f16::ONE.to_bits(); 2 * 3];
+    let address = samples.as_ptr();
+    let (store, _) = convert_pixels(samples, 2, 1, 3, &conversion, None).unwrap();
+    assert_eq!(address, store.samples.as_ptr());
+}
+
+#[test]
+fn sample_tables_match_the_transform_they_replace() {
+    let simple = |primaries, transfer_function| {
+        JxlColorProfile::Simple(JxlColorEncoding::RgbColorSpace {
+            white_point: JxlWhitePoint::D65,
+            primaries,
+            transfer_function,
+            rendering_intent: RenderingIntent::Relative,
+        })
+    };
+    let icc = |curves: [moxcms::ToneReprCurve; 3]| {
+        let mut profile = ColorProfile::new_display_p3();
+        profile.cicp = None;
+        let [red, green, blue] = curves.map(Some);
+        (profile.red_trc, profile.green_trc, profile.blue_trc) = (red, green, blue);
+        JxlColorProfile::Icc(profile.encode().unwrap())
+    };
+    let gamma = moxcms::ToneReprCurve::Lut(vec![563]); // u8Fixed8 gamma 2.2
+    let lut = moxcms::ToneReprCurve::Lut(vec![0, 16_384, 65_535]);
+    let gray = JxlColorProfile::Simple(JxlColorEncoding::GrayscaleColorSpace {
+        white_point: JxlWhitePoint::D65,
+        transfer_function: JxlTransferFunction::SRGB,
+        rendering_intent: RenderingIntent::Relative,
+    });
+    let levels = [-0.5, -0.01, 0.0, 1e-4, 0.04, 0.2, 0.5, 0.73, 1.0, 1.3, 4.0];
+    let mut samples = Vec::new();
+    for red in levels {
+        for green in levels {
+            for blue in levels {
+                samples
+                    .extend([red, green, blue].map(|value| half::f16::from_f32(value).to_bits()));
+            }
+        }
+    }
+    let new = |profile: &JxlColorProfile, range| {
+        let intensity = SourceIntensityTarget::from_jxl_metadata(1_000.0);
+        ColorConversion::new(profile, AlphaMode::Straight, range, intensity).unwrap()
+    };
+    for (index, (profile, range)) in [
+        (
+            simple(JxlPrimaries::SRGB, JxlTransferFunction::SRGB),
+            SourceDynamicRange::Sdr,
+        ),
+        (
+            simple(JxlPrimaries::P3, JxlTransferFunction::PQ),
+            SourceDynamicRange::Pq,
+        ),
+        (
+            simple(JxlPrimaries::BT2100, JxlTransferFunction::HLG),
+            SourceDynamicRange::Hlg,
+        ),
+        (linear_profile(JxlPrimaries::P3), SourceDynamicRange::Linear),
+        (gray, SourceDynamicRange::Sdr),
+        (
+            icc([(); 3].map(|()| gamma.clone())),
+            SourceDynamicRange::Sdr,
+        ),
+        (icc([(); 3].map(|()| lut.clone())), SourceDynamicRange::Sdr),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut conversion = new(profile, *range);
+        // Limited profiles reject the levels outside their range.
+        conversion.clamp_to_nominal_range = conversion.input_range.is_some();
+        let table = conversion.sample_table().unwrap();
+        assert!(table.is_some(), "case {index}");
+        let convert = |table: Option<&SampleTable>| {
+            let mut input = vec![0.0; samples.len()];
+            let mut output = input.clone();
+            conversion
+                .convert_chunk(&samples, 3, table, &mut input, &mut output)
+                .unwrap();
+            output
+        };
+        for (actual, expected) in convert(table.as_ref()).iter().zip(convert(None)) {
+            assert!(
+                (actual - expected).abs() <= 2e-6 * expected.abs().max(1.0),
+                "case {index}: {actual} != {expected}"
+            );
+        }
+    }
+    // One table cannot hold curves that differ per channel, and the matrix
+    // does not apply to a Lab connection space.
+    let mixed = icc([gamma.clone(), gamma, lut]);
+    let mut lab = ColorProfile::new_srgb();
+    lab.pcs = DataColorSpace::Lab;
+    for profile in [mixed, JxlColorProfile::Icc(lab.encode().unwrap())] {
+        let conversion = new(&profile, SourceDynamicRange::Sdr);
+        assert!(conversion.sample_table().unwrap().is_none());
+    }
+    // Any rounding in the table of a linear source would push the blue of this
+    // pixel beyond the f16 range.
+    let linear = new(
+        &linear_profile(JxlPrimaries::P3),
+        SourceDynamicRange::Linear,
+    );
+    let pixel = [51_776.0, 65_472.0, 65_504.0].map(|value| half::f16::from_f32(value).to_bits());
+    assert!(convert_pixels(pixel.to_vec(), 1, 1, 3, &linear, None).is_ok());
 }
 
 #[test]
@@ -371,7 +490,7 @@ fn sampled_rgb_and_gray_curves_accept_nominal_samples_and_reject_clipping() {
         let source = JxlColorProfile::Icc(profile.encode().unwrap());
         let conversion = ColorConversion::new(
             &source,
-            false,
+            AlphaMode::Straight,
             SourceDynamicRange::Sdr,
             SourceIntensityTarget::from_jxl_metadata(1_000.0),
         )
@@ -387,11 +506,11 @@ fn sampled_rgb_and_gray_curves_accept_nominal_samples_and_reject_clipping() {
                 .map(half::f16::from_f32)
                 .map(half::f16::to_bits)
         };
-        let (store, _) = convert_pixels(vec![pixel(0.5)], 1, 1, true, &conversion, None).unwrap();
+        let (store, _) = convert_rgba(&[pixel(0.5)], 1, 1, &conversion).unwrap();
         assert!((store.coarse_pixels()[0] - 0.25).abs() < 0.0005);
         for value in [-0.1, 1.1] {
             assert!(matches!(
-                convert_pixels(vec![pixel(value)], 1, 1, true, &conversion, None),
+                convert_rgba(&[pixel(value)], 1, 1, &conversion),
                 Err(DecodeError::UnsupportedColorProfile(_))
             ));
         }
@@ -408,7 +527,7 @@ fn gamma_profiles_preserve_above_white_even_when_negative_values_are_unsupported
     profile.blue_trc = Some(curve);
     let conversion = ColorConversion::new(
         &JxlColorProfile::Icc(profile.encode().unwrap()),
-        false,
+        AlphaMode::Straight,
         SourceDynamicRange::Sdr,
         SourceIntensityTarget::from_jxl_metadata(1_000.0),
     )
@@ -422,7 +541,7 @@ fn gamma_profiles_preserve_above_white_even_when_negative_values_are_unsupported
     let pixel = [2.0_f32, 2.0, 2.0, 1.0]
         .map(half::f16::from_f32)
         .map(half::f16::to_bits);
-    let (store, _) = convert_pixels(vec![pixel], 1, 1, true, &conversion, None).unwrap();
+    let (store, _) = convert_rgba(&[pixel], 1, 1, &conversion).unwrap();
     assert!((store.coarse_pixels()[0] - 4.0).abs() < 0.0005);
 }
 
@@ -459,7 +578,7 @@ fn lut_profiles_use_declared_intent_and_reject_extended_domain() {
         let source = JxlColorProfile::Icc(profile.encode().unwrap());
         let conversion = ColorConversion::new(
             &source,
-            false,
+            AlphaMode::Straight,
             SourceDynamicRange::Sdr,
             SourceIntensityTarget::from_jxl_metadata(1_000.0),
         )
@@ -475,7 +594,7 @@ fn lut_profiles_use_declared_intent_and_reject_extended_domain() {
                 .map(half::f16::from_f32)
                 .map(half::f16::to_bits),
         ];
-        let (store, _) = convert_pixels(pixels, 1, 1, true, &conversion, None).unwrap();
+        let (store, _) = convert_rgba(&pixels, 1, 1, &conversion).unwrap();
         results.push(store.coarse_pixels()[0]);
         let pixels = vec![
             [-0.1_f32, 1.2, 0.6, 1.0]
@@ -483,7 +602,7 @@ fn lut_profiles_use_declared_intent_and_reject_extended_domain() {
                 .map(half::f16::to_bits),
         ];
         assert!(matches!(
-            convert_pixels(pixels, 1, 1, true, &conversion, None),
+            convert_rgba(&pixels, 1, 1, &conversion),
             Err(DecodeError::UnsupportedColorProfile(_))
         ));
     }
@@ -504,10 +623,25 @@ fn packed(rgba: [f32; 4]) -> CanonicalPixel {
     rgba.map(half::f16::from_f32).map(half::f16::to_bits)
 }
 
+fn convert_rgba(
+    pixels: &[CanonicalPixel],
+    width: u32,
+    height: u32,
+    conversion: &ColorConversion,
+) -> Result<(DecodedTileStore, PixelStats), DecodeError> {
+    let samples = pixels.as_flattened().to_vec();
+    convert_pixels(samples, width, height, 4, conversion, None)
+}
+
 fn linear_conversion(profile: &JxlColorProfile, associated: bool) -> ColorConversion {
+    let alpha = if associated {
+        AlphaMode::Associated
+    } else {
+        AlphaMode::Straight
+    };
     ColorConversion::new(
         profile,
-        associated,
+        alpha,
         SourceDynamicRange::Linear,
         SourceIntensityTarget::FALLBACK,
     )
@@ -542,12 +676,10 @@ fn linear_unit_rule_scans_only_original_profile_floats_with_an_explicit_target()
         (254.875, false, true, 1.0, 254.875, true),
     ] {
         let scanned = std::cell::Cell::new(false);
-        let unit = linear_source(raw_t, xyb, float_samples)
-            .linear_unit(|| {
-                scanned.set(true);
-                Ok(m)
-            })
-            .unwrap();
+        let unit = linear_source(raw_t, xyb, float_samples).linear_unit(|| {
+            scanned.set(true);
+            m
+        });
         assert!((unit.nits - expected).abs() < 0.0001);
         // Only the default target leaves the unit uncalibrated.
         assert_eq!(unit.assumed, raw_t == 255.0);
@@ -558,14 +690,8 @@ fn linear_unit_rule_scans_only_original_profile_floats_with_an_explicit_target()
         );
     }
     // The default check uses raw metadata, independently of the validated value.
-    let unit = linear_source(f32::NAN, true, true)
-        .linear_unit(|| unreachable!("XYB never scans"))
-        .unwrap();
+    let unit = linear_source(f32::NAN, true, true).linear_unit(|| unreachable!("XYB never scans"));
     assert_eq!(unit.nits, 1_000.0);
-    assert!(matches!(
-        linear_source(1_000.0, false, true).linear_unit(|| Err(profile_error("scan failed"))),
-        Err(DecodeError::UnsupportedColorProfile(_))
-    ));
 }
 
 #[test]
@@ -632,7 +758,6 @@ fn hdr_signals_present_their_measured_peak_and_decode_by_their_target() {
             rendering_intent: RenderingIntent::Relative,
         });
         let intensity = SourceIntensityTarget::new(f64::from(target)).unwrap();
-        let conversion = ColorConversion::new(&profile, false, dynamic_range, intensity).unwrap();
         let source = SourceCalibration {
             dynamic_range,
             raw_intensity: target,
@@ -640,16 +765,66 @@ fn hdr_signals_present_their_measured_peak_and_decode_by_their_target() {
             xyb,
             float_samples: true,
         };
-        let pixels = vec![packed([sample, sample, sample, 1.0])];
-        let calibrated =
-            calibrate_and_convert(pixels, 1, 1, true, conversion, source, None).unwrap();
-        let peak = calibrated.source_peak.nits();
-        assert!(
-            (peak - expected).abs() <= expected * 1e-5,
-            "{dynamic_range:?} T={target} sample={sample}: {peak} vs {expected}"
+        for mode in [AlphaMode::Straight, AlphaMode::Associated] {
+            let associated = mode == AlphaMode::Associated;
+            // Associated alpha is unsupported for the linear XYB fallback.
+            if associated && xyb {
+                continue;
+            }
+            let conversion =
+                ColorConversion::new(&profile, mode, dynamic_range, intensity).unwrap();
+            // Associated samples are premultiplied in the signal encoding.
+            // Linearizing before unpremultiplication would change the peak.
+            let alpha = if associated { 0.5 } else { 1.0 };
+            let signal = sample * alpha;
+            let pixels = packed([signal, signal, signal, alpha]).to_vec();
+            let calibrated =
+                calibrate_and_convert(pixels, 1, 1, 4, conversion, source, None).unwrap();
+            let peak = calibrated.source_peak.nits();
+            assert!(
+                (peak - expected).abs() <= expected * 1e-5,
+                "{dynamic_range:?} T={target} sample={sample} associated={associated}: {peak} vs {expected}"
+            );
+            assert_eq!(calibrated.hdr_source, hdr, "{dynamic_range:?} T={target}");
+            assert_eq!(calibrated.linear_unit, None);
+        }
+    }
+}
+
+#[test]
+fn associated_alpha_needs_the_embedded_encoding_and_no_lossy_hdr_signal() {
+    use AlphaMode::{Associated, AssociatedXybLinear, AssociatedXybSdr};
+    use SourceDynamicRange::{Hlg, Linear, Pq, Sdr};
+    // (range, XYB, decoder output in the embedded encoding, mode if supported)
+    for (dynamic_range, xyb, in_embedded_encoding, expected) in [
+        // Original-profile RGB and grayscale always output their encoding.
+        (Sdr, false, true, Some(Associated)),
+        (Linear, false, true, Some(Associated)),
+        (Pq, false, true, Some(Associated)),
+        (Hlg, false, true, Some(Associated)),
+        (Sdr, true, true, Some(AssociatedXybSdr)),
+        (Linear, true, true, Some(AssociatedXybLinear)),
+        (Pq, true, true, None),
+        (Hlg, true, true, None),
+        // XYB with an ICC profile or non-D65 grayscale outputs linear.
+        (Sdr, true, false, None),
+        (Linear, true, false, None),
+    ] {
+        let source = SourceCalibration {
+            dynamic_range,
+            ..linear_source(255.0, xyb, false)
+        };
+        let case = format!("{dynamic_range:?} xyb={xyb} embedded={in_embedded_encoding}");
+        assert_eq!(
+            alpha_mode(true, source, in_embedded_encoding).ok(),
+            expected,
+            "{case}"
         );
-        assert_eq!(calibrated.hdr_source, hdr, "{dynamic_range:?} T={target}");
-        assert_eq!(calibrated.linear_unit, None);
+        assert_eq!(
+            alpha_mode(false, source, in_embedded_encoding).ok(),
+            Some(AlphaMode::Straight),
+            "{case}"
+        );
     }
 }
 
@@ -672,17 +847,18 @@ fn hdr_signals_beyond_the_decoder_range_saturate_instead_of_overflowing() {
             rendering_intent: RenderingIntent::Relative,
         });
         let intensity = SourceIntensityTarget::new(1_000.0).unwrap();
-        let conversion = ColorConversion::new(&profile, false, dynamic_range, intensity).unwrap();
+        let conversion =
+            ColorConversion::new(&profile, AlphaMode::Straight, dynamic_range, intensity).unwrap();
         for sample in samples {
             let bound = if sample < 0.0 { lower } else { upper };
             assert_eq!(
-                conversion.unpack(packed([sample; 4]), 0),
-                conversion.unpack(packed([bound; 4]), 0),
+                conversion.unpack(&packed([sample; 4]), 0),
+                conversion.unpack(&packed([bound; 4]), 0),
                 "{dynamic_range:?} sample={sample}"
             );
         }
         let pixels = samples.map(|sample| packed([sample, sample, sample, 1.0]));
-        convert_pixels(pixels.to_vec(), 3, 1, true, &conversion, None).unwrap();
+        convert_rgba(&pixels, 3, 1, &conversion).unwrap();
     }
 }
 
@@ -713,7 +889,7 @@ fn conversion_table_rejects_inconsistent_outputs_and_keeps_sdr_fallback_relative
             matches!(
                 ColorConversion::new(
                     &encoded(output),
-                    false,
+                    AlphaMode::Straight,
                     range,
                     SourceIntensityTarget::FALLBACK
                 ),
@@ -732,16 +908,21 @@ fn conversion_table_rejects_inconsistent_outputs_and_keeps_sdr_fallback_relative
     );
     let sdr = ColorConversion::new(
         &linear,
-        false,
+        AlphaMode::Straight,
         SourceDynamicRange::Sdr,
         SourceIntensityTarget::FALLBACK,
     )
     .unwrap();
     assert_eq!(sdr.scale, 1.0);
     for range in [SourceDynamicRange::Pq, SourceDynamicRange::Hlg] {
-        let conversion =
-            ColorConversion::new(&linear, false, range, SourceIntensityTarget::FALLBACK).unwrap();
-        assert_eq!(conversion.unpack(packed([0.5; 4]), 0), 0.5);
+        let conversion = ColorConversion::new(
+            &linear,
+            AlphaMode::Straight,
+            range,
+            SourceIntensityTarget::FALLBACK,
+        )
+        .unwrap();
+        assert_eq!(conversion.unpack(&packed([0.5; 4]), 0), 0.5);
         assert!(conversion.hlg_gamma.is_none());
         assert!((conversion.scale - 1_000.0 / HDR_REFERENCE_WHITE_NITS).abs() < 1e-6);
     }
@@ -755,22 +936,18 @@ fn luminance_calibration_ignores_transparent_pixels_and_saturated_max_rgb() {
         packed([12.5, 12.5, 12.5, 1.0]),
         packed([15.9, 0.0, 0.0, 1.0]),
     ];
-    let maximum = conversion.maximum_luminance(&pixels).unwrap();
+    let maximum = conversion.maximum_luminance(pixels.as_flattened(), 4);
     // ICC matrix coefficients have s15Fixed16 precision.
     assert!((maximum - 12.5).abs() < 0.001);
-    let unit = source
-        .linear_unit(|| conversion.maximum_luminance(&pixels))
-        .unwrap();
+    let unit = source.linear_unit(|| conversion.maximum_luminance(pixels.as_flattened(), 4));
     assert!((unit.nits - 80.0).abs() < 0.01);
     // Hiding white behind straight alpha 0 calibrates like cropping it away.
     let hidden = [packed([12.5, 12.5, 12.5, 0.0]), pixels[1]];
     assert_eq!(
-        conversion.maximum_luminance(&hidden).unwrap(),
-        conversion.maximum_luminance(&pixels[1..]).unwrap()
+        conversion.maximum_luminance(hidden.as_flattened(), 4),
+        conversion.maximum_luminance(pixels[1..].as_flattened(), 4)
     );
-    let hidden_unit = source
-        .linear_unit(|| conversion.maximum_luminance(&hidden))
-        .unwrap();
+    let hidden_unit = source.linear_unit(|| conversion.maximum_luminance(hidden.as_flattened(), 4));
     assert!(hidden_unit.nits > unit.nits * 3.0);
 }
 
@@ -783,24 +960,28 @@ fn luminance_pass_uses_visible_straight_and_associated_color_and_gray_channel_ze
         packed([100.0, f32::INFINITY, 100.0, 1.0]),
         packed([100.0, 100.0, 100.0, f32::NAN]),
     ];
-    assert_eq!(straight.maximum_luminance(&invalid).unwrap(), 0.0);
+    assert_eq!(straight.maximum_luminance(invalid.as_flattened(), 4), 0.0);
     let pixels = [
         packed([6.25, 6.25, 6.25, 0.5]),
         packed([100.0, 100.0, 100.0, 0.0]),
     ];
     // Associated color is unpremultiplied. In both modes, the transparent
     // pixel does not count.
-    assert!((associated.maximum_luminance(&pixels).unwrap() - 12.5).abs() < 1e-6);
-    assert!((straight.maximum_luminance(&pixels).unwrap() - 6.25).abs() < 1e-5);
+    assert!((associated.maximum_luminance(pixels.as_flattened(), 4) - 12.5).abs() < 1e-6);
+    assert!((straight.maximum_luminance(pixels.as_flattened(), 4) - 6.25).abs() < 1e-5);
     let gray = JxlColorProfile::Simple(JxlColorEncoding::GrayscaleColorSpace {
         white_point: JxlWhitePoint::D65,
         transfer_function: JxlTransferFunction::Linear,
         rendering_intent: RenderingIntent::Relative,
     });
+    let gray_associated = linear_conversion(&gray, true);
     let gray = linear_conversion(&gray, false);
     assert_eq!(
-        gray.maximum_luminance(&[packed([12.5, 100.0, 200.0, 1.0])])
-            .unwrap(),
+        gray.maximum_luminance(&packed([12.5, 100.0, 200.0, 1.0]), 4),
+        12.5
+    );
+    assert_eq!(
+        gray_associated.maximum_luminance(&packed([6.25, 100.0, 200.0, 0.5]), 4),
         12.5
     );
 }
@@ -818,7 +999,7 @@ fn native_linear_peak_is_visible_full_resolution_straight_color_without_a_target
         let mut conversion = linear_conversion(&working_profile(), false);
         conversion.scale = unit_nits / HDR_REFERENCE_WHITE_NITS;
         let pixels = vec![packed([sample, sample, sample, 1.0])];
-        let (_, stats) = convert_pixels(pixels, 1, 1, true, &conversion, None).unwrap();
+        let (_, stats) = convert_rgba(&pixels, 1, 1, &conversion).unwrap();
         assert!((measured_source_peak(stats.peak).nits() - expected).abs() < tolerance);
     }
     let conversion = linear_conversion(&working_profile(), false);
@@ -827,18 +1008,17 @@ fn native_linear_peak_is_visible_full_resolution_straight_color_without_a_target
     let mut pixels = vec![packed([0.5, 0.5, 0.5, 1.0]); 4_097 * 18];
     pixels[0] = packed([20.0, 20.0, 20.0, 0.0]);
     *pixels.last_mut().unwrap() = packed([4.0, 4.0, 4.0, 0.25]);
-    let (store, stats) = convert_pixels(pixels, 4_097, 18, false, &conversion, None).unwrap();
+    let (store, stats) = convert_rgba(&pixels, 4_097, 18, &conversion).unwrap();
     assert_eq!(store.coarse_downsample(), 2);
     assert_eq!(measured_source_peak(stats.peak).nits(), 812.0);
     assert!(store.coarse_pixels().iter().all(|v| *v < 4.0));
     let mut associated = linear_conversion(&working_profile(), true);
     let pixels = vec![packed([6.25, 6.25, 6.25, 0.5])];
     let unit = linear_source(1_000.0, false, true)
-        .linear_unit(|| associated.maximum_luminance(&pixels))
-        .unwrap();
+        .linear_unit(|| associated.maximum_luminance(pixels.as_flattened(), 4));
     assert!((unit.nits - 80.0).abs() < 0.001);
     associated.scale = unit.nits / HDR_REFERENCE_WHITE_NITS;
-    let (store, stats) = convert_pixels(pixels, 1, 1, false, &associated, None).unwrap();
+    let (store, stats) = convert_rgba(&pixels, 1, 1, &associated).unwrap();
     assert!((measured_source_peak(stats.peak).nits() - 1_000.0).abs() < 0.001);
     assert!((store.coarse_pixels()[0] - 1_000.0 / HDR_REFERENCE_WHITE_NITS).abs() < 0.001);
 }
@@ -874,7 +1054,7 @@ fn measured_peak_leaves_out_the_brightest_hundredth_of_a_percent() {
     let peak = |glints: usize| {
         let mut pixels = vec![packed([3.0, 3.0, 3.0, 1.0]); 200 * 150];
         pixels[..glints].fill(packed([20.0, 20.0, 20.0, 1.0]));
-        let (_, stats) = convert_pixels(pixels, 200, 150, false, &conversion, None).unwrap();
+        let (_, stats) = convert_rgba(&pixels, 200, 150, &conversion).unwrap();
         stats.presentation_peak()
     };
     // Three of 30,000 pixels do not count. The peak is the upper edge of the
@@ -905,7 +1085,7 @@ fn histogram_counts_each_visible_pixel_by_its_largest_channel() {
     pixels[1] = packed([0.0, -1.0, -2.0, 1.0]);
     pixels[2] = packed([60_000.0, 1.0, 1.0, 1.0]);
     *pixels.last_mut().unwrap() = packed([1.0, 5.0, 1.0, 0.25]);
-    let (_, stats) = convert_pixels(pixels, 4_097, 18, false, &conversion, None).unwrap();
+    let (_, stats) = convert_rgba(&pixels, 4_097, 18, &conversion).unwrap();
     // Every pixel but the transparent one.
     assert_eq!(stats.histogram.iter().sum::<u64>(), 4_097 * 18 - 1);
     let mut expected = [0; HISTOGRAM_BINS];
@@ -917,31 +1097,40 @@ fn histogram_counts_each_visible_pixel_by_its_largest_channel() {
 }
 
 #[test]
+fn faint_lossy_linear_xyb_pixels_count_with_the_color_they_show_over_black() {
+    let pixels = vec![
+        // Straight 4.0, as amplified codec noise under a small alpha.
+        packed([0.25, 0.25, 0.25, 0.0625]),
+        // A semi-transparent highlight keeps its straight 2.0.
+        packed([0.5, 0.5, 0.5, 0.25]),
+        packed([0.5, 0.5, 0.5, 1.0]),
+    ];
+    for (alpha, peak) in [
+        (AlphaMode::Associated, 4.0),
+        (AlphaMode::AssociatedXybLinear, 2.0),
+    ] {
+        let mut conversion = linear_conversion(&working_profile(), true);
+        conversion.alpha = alpha;
+        let (store, stats) = convert_rgba(&pixels, 3, 1, &conversion).unwrap();
+        assert_eq!(stats.peak, peak, "{alpha:?}");
+        // Every visible pixel counts.
+        assert_eq!(stats.histogram.iter().sum::<u64>(), 3, "{alpha:?}");
+        assert_eq!(store.coarse_pixels()[..4], [4.0, 4.0, 4.0, 0.0625]);
+    }
+}
+
+#[test]
 fn ordinary_linear_white_snaps_to_sdr_but_the_next_f16_step_is_hdr() {
     for primaries in [JxlPrimaries::SRGB, JxlPrimaries::P3, JxlPrimaries::BT2100] {
         for associated in [false, true] {
             let conversion = linear_conversion(&linear_profile(primaries.clone()), associated);
             let sample = if associated { 0.5 } else { 1.0 };
-            let (_, stats) = convert_pixels(
-                vec![packed([sample, sample, sample, 0.5])],
-                1,
-                1,
-                false,
-                &conversion,
-                None,
-            )
-            .unwrap();
+            let (_, stats) =
+                convert_rgba(&[packed([sample, sample, sample, 0.5])], 1, 1, &conversion).unwrap();
             assert_eq!(measured_source_peak(stats.peak).nits(), 203.0);
             let sample = sample * (1.0 + 1.0 / 1024.0);
-            let (_, stats) = convert_pixels(
-                vec![packed([sample, sample, sample, 0.5])],
-                1,
-                1,
-                false,
-                &conversion,
-                None,
-            )
-            .unwrap();
+            let (_, stats) =
+                convert_rgba(&[packed([sample, sample, sample, 0.5])], 1, 1, &conversion).unwrap();
             assert!(measured_source_peak(stats.peak).nits() > 203.0);
         }
     }
@@ -952,34 +1141,20 @@ fn conversion_rejects_nonfinite_half_output_before_publication() {
     for range in [SourceDynamicRange::Linear, SourceDynamicRange::Sdr] {
         let mut conversion = ColorConversion::new(
             &working_profile(),
-            false,
+            AlphaMode::Straight,
             range,
             SourceIntensityTarget::FALLBACK,
         )
         .unwrap();
         for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(matches!(
-                convert_pixels(
-                    vec![packed([value, 0.5, 0.5, 1.0])],
-                    1,
-                    1,
-                    true,
-                    &conversion,
-                    None
-                ),
+                convert_rgba(&[packed([value, 0.5, 0.5, 1.0])], 1, 1, &conversion),
                 Err(DecodeError::NonFiniteOutput)
             ));
         }
         conversion.scale = 2.0;
         assert!(matches!(
-            convert_pixels(
-                vec![packed([65_504.0, 1.0, 1.0, 1.0])],
-                1,
-                1,
-                true,
-                &conversion,
-                None
-            ),
+            convert_rgba(&[packed([65_504.0, 1.0, 1.0, 1.0])], 1, 1, &conversion),
             Err(DecodeError::NonFiniteOutput)
         ));
     }
@@ -1041,7 +1216,7 @@ fn gain_map_budget_is_what_the_base_image_leaves_of_the_memory_ceiling() {
     let box_size = u32::from_be_bytes(bytes[box_type - 4..box_type].try_into().unwrap());
     // The box payload, plus three 16-bit samples per gain map pixel.
     let gain_map_bytes = u64::from(box_size - 8) + 1_024 * 1_024 * 3 * 2;
-    let base_bytes = estimated_memory_cost_bytes(1_024, 1_024).unwrap()
+    let base_bytes = estimated_memory_cost_bytes(1_024, 1_024, 3).unwrap()
         + estimated_conversion_scratch_bytes(1_024, 1_024).unwrap();
     let decode = |gain_map_budget: u64| {
         let limits = DecodeLimits {

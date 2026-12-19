@@ -66,9 +66,9 @@
     {{/each}}
 
     {{!-- cargo-about can't find these licenses: Adwaita Sans isn't a Rust
-    crate, and the egui-phosphor crate's license covers only its code, not the
-    Phosphor Icons font it embeds. Update these copies when a bundled asset
-    changes. --}}
+    crate, and the licenses of egui-phosphor and sctk-adwaita cover only their
+    code, not the Phosphor Icons and Cantarell fonts they embed. Update these
+    copies when a bundled asset changes. --}}
     <section>
       <h2 id="bundled-fonts-and-icons">Bundled fonts and icons</h2>
       <h3><a href="https://gitlab.gnome.org/GNOME/adwaita-fonts">Adwaita Sans 49.0</a></h3>
@@ -168,6 +168,15 @@ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
+</pre>
+      <h3><a href="https://gitlab.gnome.org/GNOME/cantarell-fonts">Cantarell Regular 0.05</a></h3>
+      <p>
+        Embedded by sctk-adwaita in the Linux build for window title bars.
+        Licensed under the SIL Open Font License 1.1, the same license as
+        Adwaita Sans above.
+      </p>
+      <pre>Copyright (c) 2009-2011, Understanding Limited (dave@understandinglimited.com),
+Copyright (c) 2010-2011, Jakub Steiner (jimmac@gmail.com).
 </pre>
     </section>
     <section>

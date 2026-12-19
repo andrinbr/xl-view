@@ -81,7 +81,6 @@ fn newer_tile_generation_discards_queued_stale_work() {
 #[ignore = "requires a native GPU adapter for tile upload and mip generation"]
 fn tiled_cache_uploads_one_tile_and_hits_on_repeated_view() {
     let (device, queue) = request_native_test_gpu(
-        crate::gpu::native_backends(),
         wgpu::Features::CLEAR_TEXTURE,
         "tile-cache test requires a native GPU adapter",
     );

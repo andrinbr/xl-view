@@ -16,7 +16,6 @@ $repositoryRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."
 $packagerConfig = Join-Path $PSScriptRoot "Packager.toml"
 $outputDirectory = Join-Path $repositoryRoot "target\windows"
 $temporaryRoot = Join-Path ([System.IO.Path]::GetTempPath()) "xl-view-windows-$([guid]::NewGuid())"
-$targetTriple = "x86_64-pc-windows-msvc"
 
 # Cargo reads .cargo/config.toml from the working directory, not from the manifest
 # path, so every Cargo command must run from the repository root to pick up crt-static.
@@ -24,6 +23,10 @@ Push-Location $repositoryRoot
 
 try {
     New-Item -ItemType Directory -Path $temporaryRoot | Out-Null
+
+    # Build natively for the host, so an ARM64 machine produces the ARM64 packages.
+    $targetTriple = rustc --print host-tuple
+    $architecture = $targetTriple.Split("-")[0]
 
     # Read the root package version and ensure the standalone Packager config agrees.
     $metadata = cargo metadata --format-version 1 --no-deps --locked | ConvertFrom-Json
@@ -37,8 +40,8 @@ try {
         throw "$packagerConfig version does not match xl-view $version."
     }
 
-    $portableName = "xl-view-v$version-windows-x86_64-portable.zip"
-    $setupName = "xl-view-v$version-windows-x86_64-setup.exe"
+    $portableName = "xl-view-v$version-windows-$architecture-portable.zip"
+    $setupName = "xl-view-v$version-windows-$architecture-setup.exe"
     $portableArchive = Join-Path $temporaryRoot $portableName
 
     # Build the release executable in Cargo's configured target directory.
@@ -64,6 +67,7 @@ try {
     Copy-Item -LiteralPath $releaseExecutable -Destination (Join-Path $portableRoot "xl-view.exe")
 
     # Keep this list in sync with Packager.toml so both packages ship the same notices.
+    # Only the Setup adds NSIS-INSTALLER-LICENSE.txt, as the ZIP contains no NSIS parts.
     $licenses = @(
         "LICENSE"
         "COPYRIGHT"

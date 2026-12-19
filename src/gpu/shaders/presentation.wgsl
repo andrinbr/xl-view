@@ -22,9 +22,13 @@ const CHECKERBOARD_MEAN: f32 = 0.25;
 const WORKING_REFERENCE_WHITE_NITS: f32 = 203.0;
 // Mirrored by HLG_PATTERN_SOURCE_PEAK_NITS in surface.rs.
 const HLG_PATTERN_SOURCE_PEAK_NITS: f32 = 1000.0;
+// Set per pipeline by create_presentation_pipeline in presentation.rs. The
+// code they switch off is left out of the compiled shader, which makes it
+// faster to compile.
+override PQ_OUTPUT: bool;
+override DIAGNOSTICS_PATTERN: bool;
 
 struct Params {
-    pq_output: u32,
     content_mode: u32,
     background_mode: u32,
     // The luminance the output shows working-space white and UI white at.
@@ -100,7 +104,7 @@ fn canonical_input(uv: vec2f, position: vec2u) -> vec4f {
     if params.content_mode == CONTENT_EMPTY_STATE {
         return vec4f(vec3f(EMPTY_STATE_GREY), 1.0);
     }
-    if params.content_mode == CONTENT_DIAGNOSTICS_PATTERN {
+    if DIAGNOSTICS_PATTERN && params.content_mode == CONTENT_DIAGNOSTICS_PATTERN {
         // Decode the pattern like a 1,000-nit HLG file, into the fixed working
         // space. The effective peak uniform includes exposure and presentation
         // white and would change the HLG system gamma.
@@ -350,7 +354,7 @@ fn output_transform(working: vec3f, ui: vec4f, position: vec2u) -> vec3f {
     // target is 100 nits times the current EDR headroom and can lie below it.
     let ui_white_nits = min(params.presentation_white_nits, params.output_peak_nits);
 
-    if params.pq_output != 0u {
+    if PQ_OUTPUT {
         // PQ retains the BT.2020 destination gamut. Only apply its final
         // numerical safety projection.
         let image_nits = bound_rgb_preserving_luminance(

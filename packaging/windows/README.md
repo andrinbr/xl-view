@@ -24,6 +24,8 @@ both packages, and confirms that the finished artifacts are non-empty. The
 results are written to:
 
 ```text
-target/windows/xl-view-vX.Y.Z-windows-x86_64-portable.zip
-target/windows/xl-view-vX.Y.Z-windows-x86_64-setup.exe
+target/windows/xl-view-vX.Y.Z-windows-ARCH-portable.zip
+target/windows/xl-view-vX.Y.Z-windows-ARCH-setup.exe
 ```
+
+`ARCH` is the build machine's architecture, `x86_64` or `aarch64`.

@@ -1,11 +1,11 @@
-use wgpu::TextureFormat;
 use wgpu::util::DeviceExt;
 
+use super::output::{SurfaceCandidate, is_hdr_color_space};
 use super::tiles::TileCache;
 
 const PARAM_BUFFER_USAGE: wgpu::BufferUsages =
     wgpu::BufferUsages::UNIFORM.union(wgpu::BufferUsages::COPY_DST);
-const PRESENTATION_PARAM_WORD_COUNT: usize = 21;
+const PRESENTATION_PARAM_WORD_COUNT: usize = 20;
 /// The sidebar, the toolbar and the toast. Matches `MAX_BLUR_PANELS` in
 /// presentation.wgsl.
 pub(super) const MAX_BLUR_PANELS: usize = 3;
@@ -25,7 +25,6 @@ pub(super) enum ContentMode {
 /// field order and representation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct PresentationParams {
-    pub(super) pq_output: bool,
     pub(super) content_mode: ContentMode,
     pub(super) background_mode: u32,
     pub(super) presentation_white_nits: f32,
@@ -51,7 +50,6 @@ pub(super) struct PresentationParams {
 impl PresentationParams {
     fn to_words(self) -> [u32; PRESENTATION_PARAM_WORD_COUNT] {
         [
-            u32::from(self.pq_output),
             self.content_mode as u32,
             self.background_mode,
             self.presentation_white_nits.to_bits(),
@@ -150,11 +148,12 @@ pub(super) struct PresentationBindings<'a> {
 impl PresentationResources {
     pub(super) fn new(
         device: &wgpu::Device,
-        target_format: TextureFormat,
+        candidate: SurfaceCandidate,
+        diagnostics_pattern: bool,
         params: PresentationParams,
         bindings: &PresentationBindings<'_>,
     ) -> Self {
-        let pipeline = create_presentation_pipeline(device, target_format);
+        let pipeline = create_presentation_pipeline(device, candidate, diagnostics_pattern);
         let params = params.to_ne_bytes();
         let params_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("presentation parameters"),
@@ -214,10 +213,11 @@ impl PresentationResources {
     pub(super) fn rebuild_pipeline(
         &mut self,
         device: &wgpu::Device,
-        target_format: TextureFormat,
+        candidate: SurfaceCandidate,
+        diagnostics_pattern: bool,
         bindings: &PresentationBindings<'_>,
     ) {
-        self.pipeline = create_presentation_pipeline(device, target_format);
+        self.pipeline = create_presentation_pipeline(device, candidate, diagnostics_pattern);
         self.rebuild_bind_group(device, bindings);
     }
 }
@@ -234,7 +234,8 @@ fn presentation_shader_source() -> String {
 
 fn create_presentation_pipeline(
     device: &wgpu::Device,
-    target_format: TextureFormat,
+    candidate: SurfaceCandidate,
+    diagnostics_pattern: bool,
 ) -> wgpu::RenderPipeline {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("presentation shader"),
@@ -244,8 +245,23 @@ fn create_presentation_pipeline(
         device,
         "presentation pipeline",
         &shader,
-        target_format,
+        candidate.format,
+        &presentation_constants(candidate, diagnostics_pattern),
     )
+}
+
+/// The values of the presentation shader's `override` constants.
+fn presentation_constants(
+    candidate: SurfaceCandidate,
+    diagnostics_pattern: bool,
+) -> [(&'static str, f64); 2] {
+    [
+        (
+            "PQ_OUTPUT",
+            f64::from(is_hdr_color_space(candidate.color_space)),
+        ),
+        ("DIAGNOSTICS_PATTERN", f64::from(diagnostics_pattern)),
+    ]
 }
 
 fn create_presentation_bind_group(

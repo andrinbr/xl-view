@@ -2,7 +2,6 @@ use super::*;
 
 fn distinct_parameters() -> PresentationParams {
     PresentationParams {
-        pq_output: true,
         content_mode: ContentMode::DecodedImage,
         background_mode: 17,
         presentation_white_nits: 5.0,
@@ -31,29 +30,74 @@ fn parameters_serialize_in_wgsl_word_order() {
     assert_eq!(
         distinct_parameters().to_words(),
         [
-            1,                  // 0: pq_output
-            2,                  // 1: content_mode
-            17,                 // 2: background_mode
-            5.0_f32.to_bits(),  // 3: presentation_white_nits
-            6.0_f32.to_bits(),  // 4: effective_source_peak_nits
-            7.0_f32.to_bits(),  // 5: output_peak_nits
-            8.0_f32.to_bits(),  // 6: exposure_scale
-            9.0_f32.to_bits(),  // 7: effective_source_peak_pq
-            10.0_f32.to_bits(), // 8: output_peak_pq
-            11,                 // 9: viewport_width
-            12,                 // 10: viewport_height
-            13,                 // 11: image_width
-            14,                 // 12: image_height
-            15.0_f32.to_bits(), // 13: view_center_x
-            16.0_f32.to_bits(), // 14: view_center_y
-            17.0_f32.to_bits(), // 15: view_scale
-            1,                  // 16: tiled_image
-            22,                 // 17: tile_size
-            23,                 // 18: tile_columns
-            24,                 // 19: tile_gutter
-            1,                  // 20: resampled_viewport
+            2,                  // 0: content_mode
+            17,                 // 1: background_mode
+            5.0_f32.to_bits(),  // 2: presentation_white_nits
+            6.0_f32.to_bits(),  // 3: effective_source_peak_nits
+            7.0_f32.to_bits(),  // 4: output_peak_nits
+            8.0_f32.to_bits(),  // 5: exposure_scale
+            9.0_f32.to_bits(),  // 6: effective_source_peak_pq
+            10.0_f32.to_bits(), // 7: output_peak_pq
+            11,                 // 8: viewport_width
+            12,                 // 9: viewport_height
+            13,                 // 10: image_width
+            14,                 // 11: image_height
+            15.0_f32.to_bits(), // 12: view_center_x
+            16.0_f32.to_bits(), // 13: view_center_y
+            17.0_f32.to_bits(), // 14: view_scale
+            1,                  // 15: tiled_image
+            22,                 // 16: tile_size
+            23,                 // 17: tile_columns
+            24,                 // 18: tile_gutter
+            1,                  // 19: resampled_viewport
         ]
     );
+}
+
+#[test]
+fn pipeline_constants_select_the_output_encoding_and_the_pattern() {
+    let pq = SurfaceCandidate {
+        color_space: wgpu::SurfaceColorSpace::Bt2100Pq,
+        format: wgpu::TextureFormat::Rgb10a2Unorm,
+    };
+    let srgb = SurfaceCandidate {
+        color_space: wgpu::SurfaceColorSpace::Srgb,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    };
+
+    assert_eq!(
+        presentation_constants(pq, false),
+        [("PQ_OUTPUT", 1.0), ("DIAGNOSTICS_PATTERN", 0.0)]
+    );
+    assert_eq!(
+        presentation_constants(srgb, true),
+        [("PQ_OUTPUT", 0.0), ("DIAGNOSTICS_PATTERN", 1.0)]
+    );
+}
+
+#[test]
+fn pipeline_constants_name_the_shader_overrides() {
+    let module = naga::front::wgsl::parse_str(&presentation_shader_source()).unwrap();
+    let mut overrides: Vec<&str> = module
+        .overrides
+        .iter()
+        .map(|(_, constant)| {
+            assert_eq!(
+                module.types[constant.ty].inner,
+                naga::TypeInner::Scalar(naga::Scalar::BOOL)
+            );
+            constant.name.as_deref().unwrap()
+        })
+        .collect();
+    let candidate = SurfaceCandidate {
+        color_space: wgpu::SurfaceColorSpace::Srgb,
+        format: wgpu::TextureFormat::Bgra8UnormSrgb,
+    };
+    let mut constants = presentation_constants(candidate, false).map(|(name, _)| name);
+
+    overrides.sort_unstable();
+    constants.sort_unstable();
+    assert_eq!(overrides, constants);
 }
 
 #[test]
@@ -99,7 +143,6 @@ fn rust_serializer_tracks_the_wgsl_field_sequence() {
     assert_eq!(
         wgsl_struct_fields("Params"),
         [
-            "pq_output",
             "content_mode",
             "background_mode",
             "presentation_white_nits",
@@ -217,7 +260,6 @@ fn shader_dither_matches_cpu_reference() {
     const GRID: u32 = 16;
     const SAMPLES_PER_POSITION: u32 = 30;
     let (device, queue) = crate::gpu::test_utils::request_native_test_gpu(
-        crate::gpu::native_backends(),
         wgpu::Features::empty(),
         "dither parity test requires a native GPU adapter",
     );

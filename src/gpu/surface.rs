@@ -34,7 +34,8 @@ use super::tiles::{TileCache, tile_texture_extent, working_set_capacity};
 use super::upload::upload_staging_buffer_bytes;
 use super::view::ViewTransform;
 use super::{
-    FailureReporter, GpuCallbacks, GpuOptions, NativeBackend, WorkerContext, lock_unpoisoned,
+    BACKEND_UNAVAILABLE_MESSAGE, FailureReporter, GpuCallbacks, GpuOptions, WorkerContext,
+    lock_unpoisoned,
 };
 use crate::cli::{BackgroundMode, OutputMode};
 use xl_view::color::{HDR_REFERENCE_WHITE_NITS, PQ_PEAK_NITS, pq_oetf};
@@ -95,12 +96,8 @@ impl GpuFailure {
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum GpuInitializationError {
-    #[error("{message} ({source})")]
-    BackendUnavailable {
-        message: &'static str,
-        #[source]
-        source: wgpu::RequestAdapterError,
-    },
+    #[error("{message} ({0})", message = BACKEND_UNAVAILABLE_MESSAGE)]
+    BackendUnavailable(#[source] wgpu::RequestAdapterError),
 
     #[error(transparent)]
     OutputUnavailable(#[from] SurfaceOutputError),
@@ -113,16 +110,9 @@ pub(crate) enum GpuInitializationError {
 }
 
 impl GpuInitializationError {
-    pub(crate) fn backend_unavailable(
-        message: &'static str,
-        source: wgpu::RequestAdapterError,
-    ) -> Self {
-        Self::BackendUnavailable { message, source }
-    }
-
     pub(crate) const fn category(&self) -> &'static str {
         match self {
-            Self::BackendUnavailable { .. } => "gpu_backend_unavailable",
+            Self::BackendUnavailable(_) => "gpu_backend_unavailable",
             Self::OutputUnavailable(_) => "gpu_output_unavailable",
             Self::SurfaceCreation(_) | Self::DeviceCreation(_) => "gpu_initialization",
         }
@@ -305,8 +295,7 @@ pub struct OutputStatus {
 
 #[expect(clippy::too_many_lines)] // Keeps surface/device/metadata initialization in one fallible transaction.
 pub(super) fn initialize(
-    instance: &wgpu::Instance,
-    backend: NativeBackend,
+    instance: wgpu::Instance,
     window: Arc<dyn Window>,
     options: GpuOptions,
     callbacks: GpuCallbacks,
@@ -334,9 +323,7 @@ pub(super) fn initialize(
         compatible_surface: Some(&surface),
         ..Default::default()
     }))
-    .map_err(|source| {
-        GpuInitializationError::backend_unavailable(backend.unavailable_message(), source)
-    })?;
+    .map_err(GpuInitializationError::BackendUnavailable)?;
     let display_target_provider = DisplayTargetProvider::new(notify_display_changed);
     #[cfg(target_os = "linux")]
     let monitor_name = current_monitor_name(window.as_ref());
@@ -404,7 +391,8 @@ pub(super) fn initialize(
     );
     let presentation = PresentationResources::new(
         &device,
-        candidate.format,
+        candidate,
+        diagnostics_pattern,
         params,
         &fallback_image_bindings.presentation(egui_layer.texture(), &image_sampler),
     );
@@ -420,7 +408,7 @@ pub(super) fn initialize(
         config,
         device,
         display_target_provider,
-        instance: instance.clone(),
+        instance,
         output_mode,
         rendering_options,
         queue,
@@ -1210,15 +1198,19 @@ impl GpuState {
             candidate,
             PhysicalSize::new(self.config.width, self.config.height),
         );
-        let format_changed = candidate.format != previous_candidate.format;
         self.set_selection(selection, reason);
-        if format_changed {
+        // The pipeline is built for the format and for PQ or sRGB output.
+        if candidate_changed {
             let bindings = self
                 .image
                 .bindings()
                 .presentation(self.egui_layer.texture(), &self.image_sampler);
-            self.presentation
-                .rebuild_pipeline(&self.device, candidate.format, &bindings);
+            self.presentation.rebuild_pipeline(
+                &self.device,
+                candidate,
+                self.diagnostics_pattern,
+                &bindings,
+            );
         }
         {
             let submission_lock = Arc::clone(&self.workers.submission_lock);
@@ -1480,7 +1472,6 @@ fn shader_parameters(
     view_transform: Option<ViewTransform>,
     diagnostics_pattern: bool,
 ) -> PresentationParams {
-    let candidate = selection.candidate();
     let (image_width, image_height) = image_dimensions.unwrap_or((1, 1));
     let center = view_transform.map_or((0.5, 0.5), |view| {
         (view.center().x as f32, view.center().y as f32)
@@ -1499,7 +1490,6 @@ fn shader_parameters(
     let exposure = rendering_options.exposure_stops.exp2();
     let effective_source_peak_nits = white_nits.max(source_peak_nits * white_scale * exposure);
     PresentationParams {
-        pq_output: is_hdr_color_space(candidate.color_space),
         content_mode: if image_dimensions.is_some() {
             ContentMode::DecodedImage
         } else if diagnostics_pattern {
