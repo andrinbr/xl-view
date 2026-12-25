@@ -1,8 +1,9 @@
 use std::io;
 
+use half::prelude::HalfFloatSliceExt;
 use wgpu::TextureFormat;
 
-use xl_view::decode::CANONICAL_BYTES_PER_PIXEL;
+use xl_view::decode::{CANONICAL_BYTES_PER_PIXEL, HALF_CONVERSION_CHUNK_SAMPLES};
 use xl_view::units::{BYTES_PER_MIB, u64_from_usize, usize_from_u32};
 
 use super::upload::TextureUploadLayout;
@@ -55,7 +56,7 @@ pub(super) fn create_rgba16f_texture(
             let source_start = usize_from_u32(source_row) * row_samples;
             let source = &pixels[source_start..source_start + row_samples];
             let destination = upload_layout.staging_row_mut(&mut staging, stripe_row);
-            encode_premultiplied_rgba16f_row(source, destination);
+            encode_rgba16f_row(source, destination);
         }
         upload_layout.write_stripe(queue, &texture, 0, &staging, stripe);
     }
@@ -69,25 +70,18 @@ pub(super) fn create_rgba16f_texture(
     Ok(texture)
 }
 
-pub(super) fn encode_premultiplied_rgba16f_row(source: &[f32], destination: &mut [u8]) {
-    for (rgba, encoded) in source
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(destination.as_chunks_mut::<CANONICAL_BYTES_PER_PIXEL>().0)
+pub(super) fn encode_rgba16f_row(source: &[f32], destination: &mut [u8]) {
+    // Converting slices is much faster than converting one sample at a time.
+    let mut converted = [half::f16::ZERO; HALF_CONVERSION_CHUNK_SAMPLES];
+    for (samples, encoded) in source
+        .chunks(HALF_CONVERSION_CHUNK_SAMPLES)
+        .zip(destination.chunks_mut(HALF_CONVERSION_CHUNK_SAMPLES * 2))
     {
-        let alpha = if rgba[3].is_finite() {
-            rgba[3].clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
-        for channel in 0..3 {
-            let bytes = half::f16::from_f32(rgba[channel] * alpha)
-                .to_bits()
-                .to_le_bytes();
-            encoded[channel * 2..channel * 2 + 2].copy_from_slice(&bytes);
+        let converted = &mut converted[..samples.len()];
+        converted.convert_from_f32_slice(samples);
+        for (value, encoded) in converted.iter().zip(encoded.as_chunks_mut::<2>().0) {
+            *encoded = value.to_le_bytes();
         }
-        encoded[6..8].copy_from_slice(&half::f16::from_f32(alpha).to_bits().to_le_bytes());
     }
 }
 
@@ -266,22 +260,6 @@ mod tests {
     }
 
     #[test]
-    fn upload_repack_premultiplies_linear_rgb() {
-        let mut encoded = [0_u8; 8];
-        encode_premultiplied_rgba16f_row(&[1.0, 0.5, 0.25, 0.5], &mut encoded);
-        let decoded: [f32; 4] = std::array::from_fn(|channel| {
-            let start = channel * 2;
-            half::f16::from_bits(u16::from_le_bytes(
-                encoded[start..start + 2].try_into().unwrap(),
-            ))
-            .to_f32()
-        });
-        for (actual, expected) in decoded.into_iter().zip([0.5, 0.25, 0.125, 0.5]) {
-            assert!((actual - expected).abs() < f32::EPSILON);
-        }
-    }
-
-    #[test]
     #[ignore = "requires a native GPU adapter for mip readback"]
     fn linear_mip_generation_preserves_light_and_premultiplied_alpha() {
         let (device, queue) = request_native_test_gpu(
@@ -289,11 +267,10 @@ mod tests {
             "mip readback test requires a native GPU adapter",
         );
 
-        // Transparent white must contribute no RGB after premultiplication. The
-        // 50% linear red result also distinguishes linear averaging from an
+        // The 50% linear red result distinguishes linear averaging from an
         // encoded-sRGB average decoded back to roughly 21.4% linear light.
         let pixels = [
-            1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0,
+            1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0,
         ];
         let texture = create_rgba16f_texture(
             &device,

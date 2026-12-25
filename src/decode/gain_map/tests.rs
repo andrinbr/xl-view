@@ -5,219 +5,6 @@ use jxl::api::{JxlTransferFunction, RenderingIntent};
 
 use super::*;
 
-const LIMIT: usize = 1 << 20;
-
-fn boxed(box_type: [u8; 4], payload: &[u8]) -> Vec<u8> {
-    let mut bytes = u32::try_from(payload.len() + 8)
-        .unwrap()
-        .to_be_bytes()
-        .to_vec();
-    bytes.extend_from_slice(&box_type);
-    bytes.extend_from_slice(payload);
-    bytes
-}
-
-fn container(boxes: &[Vec<u8>]) -> Vec<u8> {
-    let mut bytes = b"\0\0\0\x0cJXL \r\n\x87\n".to_vec();
-    bytes.extend(boxed(*b"ftyp", b"jxl \0\0\0\0jxl "));
-    bytes.extend(boxes.iter().flatten());
-    bytes
-}
-
-/// Returns at most `step` bytes per read, like a slow file.
-struct Trickle<'a> {
-    remaining: &'a [u8],
-    step: usize,
-}
-
-impl JxlBitstreamInput for Trickle<'_> {
-    fn available_bytes(&mut self) -> io::Result<usize> {
-        Ok(self.remaining.len())
-    }
-
-    fn read(&mut self, buffers: &mut [IoSliceMut<'_>]) -> io::Result<usize> {
-        let Some(buffer) = buffers.first_mut() else {
-            return Ok(0);
-        };
-        let count = self.step.min(buffer.len()).min(self.remaining.len());
-        buffer[..count].copy_from_slice(&self.remaining[..count]);
-        self.remaining = &self.remaining[count..];
-        Ok(count)
-    }
-}
-
-/// Reads the whole container through the wrapper, checking it forwards the
-/// bytes unchanged.
-fn scan(bytes: &[u8], limit: usize, step: usize) -> Capture {
-    let mut inner = Trickle {
-        remaining: bytes,
-        step,
-    };
-    let mut input = CaptureInput::new(&mut inner, limit);
-    let mut forwarded = Vec::new();
-    let mut buffer = [0_u8; 97];
-    loop {
-        let count = input.read(&mut [IoSliceMut::new(&mut buffer)]).unwrap();
-        if count == 0 {
-            break;
-        }
-        forwarded.extend_from_slice(&buffer[..count]);
-    }
-    assert_eq!(forwarded, bytes);
-    input.finish(false).unwrap()
-}
-
-fn payload(capture: Capture) -> (Vec<u8>, bool) {
-    match capture {
-        Capture::Payload(payload) => (payload.data, payload.compressed),
-        Capture::None => panic!("no gain map box was captured"),
-        Capture::Skipped(reason) => panic!("the gain map box was skipped: {reason}"),
-    }
-}
-
-fn skipped(capture: &Capture) -> Reason {
-    match capture {
-        Capture::Skipped(reason) => *reason,
-        Capture::None => panic!("no gain map box was seen"),
-        Capture::Payload(_) => panic!("the gain map box was captured"),
-    }
-}
-
-#[test]
-fn finite_boxes_are_captured_at_every_position_and_read_size() {
-    let gain_map: Vec<u8> = (0..=255).cycle().take(1_000).collect();
-    let codestream = boxed(*b"jxlc", &[0xff; 300]);
-    for boxes in [
-        vec![boxed(*b"jhgm", &gain_map), codestream.clone()],
-        vec![
-            boxed(*b"Exif", &[1; 77]),
-            codestream.clone(),
-            boxed(*b"jhgm", &gain_map),
-            boxed(*b"xml ", &[2; 5]),
-        ],
-    ] {
-        let bytes = container(&boxes);
-        for step in [1, 7, 4096] {
-            assert_eq!(
-                payload(scan(&bytes, LIMIT, step)),
-                (gain_map.clone(), false)
-            );
-        }
-    }
-}
-
-#[test]
-fn skipped_bytes_still_pass_through_the_capture() {
-    let gain_map = [9_u8; 5_000];
-    let bytes = container(&[boxed(*b"jhgm", &gain_map), boxed(*b"jxlc", &[0; 16])]);
-    let mut inner = bytes.as_slice();
-    let mut input = CaptureInput::new(&mut inner, LIMIT);
-
-    // `jxl` skips boxes it was not asked for. A native skip of the inner
-    // input would hide them.
-    assert_eq!(input.skip(usize::MAX).unwrap(), bytes.len());
-
-    assert_eq!(payload(input.finish(false).unwrap()).0, gain_map);
-}
-
-#[test]
-fn compressed_and_large_size_boxes_are_recognized() {
-    let mut wrapped = b"jhgm".to_vec();
-    wrapped.extend_from_slice(b"compressed bundle");
-    let bytes = container(&[boxed(*b"brob", &wrapped)]);
-    assert_eq!(
-        payload(scan(&bytes, LIMIT, 3)),
-        (b"compressed bundle".to_vec(), true)
-    );
-
-    // A 64-bit size follows the type when the 32-bit size is 1.
-    let mut large = 1_u32.to_be_bytes().to_vec();
-    large.extend_from_slice(b"jhgm");
-    large.extend_from_slice(&(16_u64 + 4).to_be_bytes());
-    large.extend_from_slice(b"data");
-    let bytes = container(&[large, boxed(*b"jxlc", &[0; 4])]);
-    assert_eq!(payload(scan(&bytes, LIMIT, 5)), (b"data".to_vec(), false));
-
-    // Another wrapped type is not a gain map.
-    let mut other = b"xml ".to_vec();
-    other.extend_from_slice(b"jhgm");
-    let bytes = container(&[boxed(*b"brob", &other)]);
-    assert!(matches!(scan(&bytes, LIMIT, 5), Capture::None));
-}
-
-#[test]
-fn a_box_reaching_the_end_of_the_file_is_complete_only_once_it_was_read() {
-    let mut bytes = container(&[boxed(*b"jxlc", &[0; 64])]);
-    let prefix = bytes.len();
-    bytes.extend_from_slice(&0_u32.to_be_bytes());
-    bytes.extend_from_slice(b"jhgm");
-    bytes.extend_from_slice(&vec![7; 30_000]);
-
-    let mut inner = bytes.as_slice();
-    let mut input = CaptureInput::new(&mut inner, LIMIT);
-    // The decoder stops reading shortly after the header of such a box.
-    let mut buffer = vec![0_u8; prefix + 20];
-    input.read(&mut [IoSliceMut::new(&mut buffer)]).unwrap();
-    assert_eq!(payload(input.finish(true).unwrap()).0, vec![7; 30_000]);
-
-    // Without reading to the end, the partial payload is not a gain map.
-    let mut inner = bytes.as_slice();
-    let mut input = CaptureInput::new(&mut inner, LIMIT);
-    input.read(&mut [IoSliceMut::new(&mut buffer)]).unwrap();
-    assert!(matches!(input.finish(false).unwrap(), Capture::None));
-
-    // The same holds for a finite box that is not complete yet.
-    let bytes = container(&[boxed(*b"jhgm", &[1; 100])]);
-    let mut inner = &bytes[..bytes.len() - 1];
-    let mut input = CaptureInput::new(&mut inner, LIMIT);
-    input.skip(usize::MAX).unwrap();
-    assert!(matches!(input.finish(false).unwrap(), Capture::None));
-}
-
-#[test]
-fn oversized_and_repeated_boxes_are_skipped_with_a_reason() {
-    let codestream = boxed(*b"jxlc", &[0; 8]);
-
-    // The declared size already exceeds the limit, so nothing is buffered.
-    let bytes = container(&[boxed(*b"jhgm", &[0; 101]), codestream.clone()]);
-    assert_eq!(skipped(&scan(&bytes, 100, 16)), Reason::TooLarge);
-    assert_eq!(payload(scan(&bytes, 101, 16)).0.len(), 101);
-
-    // A box without a declared size is bounded while it streams.
-    let mut open = container(std::slice::from_ref(&codestream));
-    open.extend_from_slice(&0_u32.to_be_bytes());
-    open.extend_from_slice(b"jhgm");
-    open.extend_from_slice(&[0; 101]);
-    assert_eq!(skipped(&scan(&open, 100, 16)), Reason::TooLarge);
-
-    // The exact budget arrives after an early box was already captured.
-    let mut inner = bytes.as_slice();
-    let mut input = CaptureInput::new(&mut inner, LIMIT);
-    input.skip(usize::MAX).unwrap();
-    input.set_budget(100);
-    assert_eq!(skipped(&input.finish(false).unwrap()), Reason::TooLarge);
-
-    let bytes = container(&[
-        boxed(*b"jhgm", &[1; 10]),
-        codestream,
-        boxed(*b"jhgm", &[2; 10]),
-    ]);
-    assert_eq!(skipped(&scan(&bytes, LIMIT, 16)), Reason::Unsupported);
-}
-
-#[test]
-fn bare_codestreams_and_broken_framing_capture_nothing() {
-    let mut bare = vec![0xff, 0x0a];
-    bare.extend(boxed(*b"jhgm", &[0; 32]));
-    assert!(matches!(scan(&bare, LIMIT, 4), Capture::None));
-
-    // A box smaller than its own header ends the scan. The decoder reports it.
-    let mut broken = 4_u32.to_be_bytes().to_vec();
-    broken.extend_from_slice(b"junk");
-    let bytes = container(&[broken, boxed(*b"jhgm", &[0; 32])]);
-    assert!(matches!(scan(&bytes, LIMIT, 4), Capture::None));
-}
-
 const UNIT: [(i32, u32); 5] = [(0, 1), (0, 1), (1, 1), (0, 1), (0, 1)];
 
 fn metadata(flags: u8, headrooms: [(u32, u32); 2], channels: &[[(i32, u32); 5]]) -> Vec<u8> {
@@ -234,7 +21,7 @@ fn metadata(flags: u8, headrooms: [(u32, u32); 2], channels: &[[(i32, u32); 5]])
 }
 
 fn metadata_error(bytes: &[u8]) -> Reason {
-    Metadata::parse(bytes)
+    Metadata::parse_iso21496(bytes)
         .err()
         .expect("metadata should be rejected")
 }
@@ -244,7 +31,8 @@ fn metadata_parses_per_channel_rationals() {
     let red = [(-3, 2), (5, 2), (5, 4), (1, 64), (1, 32)];
     let green = [(-1, 1), (2, 1), (1, 1), (0, 1), (-1, 8)];
     let blue = [(0, 1), (1, 1), (3, 4), (1, 4), (1, 2)];
-    let parsed = Metadata::parse(&metadata(0xc0, [(0, 1), (23, 10)], &[red, green, blue])).unwrap();
+    let parsed =
+        Metadata::parse_iso21496(&metadata(0xc0, [(0, 1), (23, 10)], &[red, green, blue])).unwrap();
     assert!(parsed.base_color_space);
     assert_eq!(parsed.base_headroom, 0.0);
     assert_eq!(parsed.alternate_headroom, 2.3);
@@ -257,7 +45,7 @@ fn metadata_parses_per_channel_rationals() {
     assert_eq!(parsed.channels[2].exponent, 4.0 / 3.0);
 
     // One set of parameters applies to all three channels.
-    let parsed = Metadata::parse(&metadata(0, [(1, 2), (3, 1)], &[red])).unwrap();
+    let parsed = Metadata::parse_iso21496(&metadata(0, [(1, 2), (3, 1)], &[red])).unwrap();
     assert!(!parsed.base_color_space);
     assert_eq!(parsed.base_headroom, 0.5);
     assert!(
@@ -271,13 +59,13 @@ fn metadata_parses_per_channel_rationals() {
     let mut extended = metadata(0x40, [(0, 1), (1, 1)], &[UNIT]);
     extended[3] = 1;
     extended.extend_from_slice(&[0xaa; 8]);
-    assert!(Metadata::parse(&extended).is_ok());
+    assert!(Metadata::parse_iso21496(&extended).is_ok());
 }
 
 #[test]
 fn metadata_rejects_reserved_flags_and_unusable_values() {
     let valid = metadata(0xc0, [(0, 1), (1, 1)], &[UNIT; 3]);
-    assert!(Metadata::parse(&valid).is_ok());
+    assert!(Metadata::parse_iso21496(&valid).is_ok());
 
     // Reserved bits include the legacy common-denominator and direction flags.
     for bit in 0..6 {
@@ -326,78 +114,26 @@ fn metadata_rejects_reserved_flags_and_unusable_values() {
         (-1, 3),
         (5, 1),
     ];
-    assert!(Metadata::parse(&metadata(0, [(0, 1), (1, 1)], &[extreme])).is_ok());
+    assert!(Metadata::parse_iso21496(&metadata(0, [(0, 1), (1, 1)], &[extreme])).is_ok());
 }
 
-fn bundle(metadata: &[u8], color_encoding: &[u8], icc: &[u8], codestream: &[u8]) -> Vec<u8> {
-    let mut bytes = vec![0];
-    bytes.extend_from_slice(&u16::try_from(metadata.len()).unwrap().to_be_bytes());
-    bytes.extend_from_slice(metadata);
-    bytes.push(u8::try_from(color_encoding.len()).unwrap());
-    bytes.extend_from_slice(color_encoding);
-    bytes.extend_from_slice(&u32::try_from(icc.len()).unwrap().to_be_bytes());
-    bytes.extend_from_slice(icc);
-    bytes.extend_from_slice(codestream);
-    bytes
-}
-
-#[test]
-fn bundles_split_into_their_fields() {
-    let bytes = bundle(b"meta", &[], &[], b"codestream");
-    let parsed = Bundle::parse(&bytes).unwrap();
-    assert_eq!(parsed.metadata, b"meta");
-    assert_eq!(parsed.codestream, b"codestream");
-    assert_eq!(parsed.alternate_encoding(), Ok(None));
-
-    // An all-default color encoding is sRGB.
-    let srgb = bundle(b"meta", &[1], &[], b"codestream");
-    assert!(matches!(
-        Bundle::parse(&srgb).unwrap().alternate_encoding(),
-        Ok(Some(JxlColorEncoding::RgbColorSpace {
-            primaries: JxlPrimaries::SRGB,
-            ..
-        }))
-    ));
-
-    // The ICC bytes declare a 255 MiB profile. They must never be decoded.
-    let icc = bundle(b"meta", &[], &[0xf8, 0xff, 0xff, 0x7f, 0], b"codestream");
-    assert_eq!(
-        Bundle::parse(&icc).unwrap().alternate_encoding(),
-        Err(Reason::UnsupportedProfile)
-    );
-
-    let mut newer = bytes.clone();
-    newer[0] = 1;
-    assert_eq!(Bundle::parse(&newer).err(), Some(Reason::Unsupported));
-    assert_eq!(
-        Bundle::parse(&bundle(b"meta", &[], &[], b"")).err(),
-        Some(Reason::Malformed)
-    );
-    for length in 0..bytes.len() - b"codestream".len() {
-        assert_eq!(
-            Bundle::parse(&bytes[..length]).err(),
-            Some(Reason::Malformed)
-        );
-    }
-}
-
-fn rgb_encoding(primaries: JxlPrimaries) -> JxlColorEncoding {
-    JxlColorEncoding::RgbColorSpace {
+fn rgb_profile(primaries: JxlPrimaries) -> JxlColorProfile {
+    JxlColorProfile::Simple(JxlColorEncoding::RgbColorSpace {
         white_point: JxlWhitePoint::D65,
         primaries,
         transfer_function: JxlTransferFunction::SRGB,
         rendering_intent: RenderingIntent::Relative,
-    }
+    })
 }
 
 #[test]
 fn gain_spaces_are_matrices_to_and_from_linear_bt2020() {
     assert!(
-        GainSpace::for_encoding(&rgb_encoding(JxlPrimaries::BT2100))
+        GainSpace::for_profile(&rgb_profile(JxlPrimaries::BT2100))
             .unwrap()
             .is_none()
     );
-    let p3 = GainSpace::for_encoding(&rgb_encoding(JxlPrimaries::P3))
+    let p3 = GainSpace::for_profile(&rgb_profile(JxlPrimaries::P3))
         .unwrap()
         .unwrap();
     for (actual, expected) in multiply(&p3.from_gain, [80_000.0, 0.0, 0.0])
@@ -406,7 +142,7 @@ fn gain_spaces_are_matrices_to_and_from_linear_bt2020() {
     {
         assert!((actual - expected).abs() < 2.0, "{actual} vs {expected}");
     }
-    let srgb = GainSpace::for_encoding(&rgb_encoding(JxlPrimaries::SRGB))
+    let srgb = GainSpace::for_profile(&rgb_profile(JxlPrimaries::SRGB))
         .unwrap()
         .unwrap();
     // White stays white, and BT.2020 red lies outside sRGB.
@@ -417,14 +153,241 @@ fn gain_spaces_are_matrices_to_and_from_linear_bt2020() {
     assert!((red[0] - 1.6605).abs() < 1e-3 && red[1] < 0.0 && red[2] < 0.0);
 
     assert_eq!(
-        GainSpace::for_encoding(&JxlColorEncoding::GrayscaleColorSpace {
-            white_point: JxlWhitePoint::D65,
-            transfer_function: JxlTransferFunction::SRGB,
-            rendering_intent: RenderingIntent::Relative,
-        })
+        GainSpace::for_profile(&JxlColorProfile::Simple(
+            JxlColorEncoding::GrayscaleColorSpace {
+                white_point: JxlWhitePoint::D65,
+                transfer_function: JxlTransferFunction::SRGB,
+                rendering_intent: RenderingIntent::Relative,
+            }
+        ))
         .err(),
         Some(Reason::UnsupportedProfile)
     );
+}
+
+#[test]
+fn icc_profiles_give_the_gain_space_of_their_encoding() {
+    for primaries in [JxlPrimaries::SRGB, JxlPrimaries::P3] {
+        let profile = rgb_profile(primaries);
+        let icc = JxlColorProfile::Icc(profile.try_as_icc().unwrap().to_vec());
+        let expected = GainSpace::for_profile(&profile).unwrap().unwrap();
+        let actual = GainSpace::for_profile(&icc).unwrap().unwrap();
+        for (actual, expected) in actual
+            .from_gain
+            .as_flattened()
+            .iter()
+            .zip(expected.from_gain.as_flattened())
+        {
+            assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
+        }
+    }
+    // A PQ profile is a LUT profile whose CICP tag names its primaries.
+    for primaries in [JxlPrimaries::SRGB, JxlPrimaries::P3, JxlPrimaries::BT2100] {
+        let expected = GainSpace::for_profile(&rgb_profile(primaries.clone())).unwrap();
+        let pq = JxlColorProfile::Simple(JxlColorEncoding::RgbColorSpace {
+            white_point: JxlWhitePoint::D65,
+            primaries,
+            transfer_function: JxlTransferFunction::PQ,
+            rendering_intent: RenderingIntent::Relative,
+        });
+        let icc = JxlColorProfile::Icc(pq.try_as_icc().unwrap().to_vec());
+        let actual = GainSpace::for_profile(&icc).unwrap();
+        assert_eq!(
+            actual.map(|space| space.from_gain),
+            expected.map(|space| space.from_gain)
+        );
+    }
+    // A gray profile has no primaries.
+    let gray = JxlColorProfile::Simple(JxlColorEncoding::GrayscaleColorSpace {
+        white_point: JxlWhitePoint::D65,
+        transfer_function: JxlTransferFunction::SRGB,
+        rendering_intent: RenderingIntent::Relative,
+    });
+    let gray = JxlColorProfile::Icc(gray.try_as_icc().unwrap().to_vec());
+    assert_eq!(
+        GainSpace::for_profile(&gray).err(),
+        Some(Reason::UnsupportedProfile)
+    );
+}
+
+#[test]
+fn cicp_primaries_need_a_well_formed_rgb_profile() {
+    let pq = JxlColorProfile::Simple(JxlColorEncoding::RgbColorSpace {
+        white_point: JxlWhitePoint::D65,
+        primaries: JxlPrimaries::P3,
+        transfer_function: JxlTransferFunction::PQ,
+        rendering_intent: RenderingIntent::Relative,
+    });
+    let icc = pq.try_as_icc().unwrap().to_vec();
+    assert_eq!(icc_cicp_primaries(&icc), Some(12));
+
+    // The tag table lies before the tag data, so its first `cicp` is the
+    // tag's entry: signature, offset and size.
+    let entry = 132
+        + icc[132..]
+            .chunks(12)
+            .position(|tag| tag.starts_with(b"cicp"))
+            .unwrap()
+            * 12;
+    let offset = u32::from_be_bytes(icc[entry + 4..entry + 8].try_into().unwrap());
+    let edited = |at: usize, bytes: &[u8]| {
+        let mut edited = icc.clone();
+        edited[at..at + bytes.len()].copy_from_slice(bytes);
+        edited
+    };
+    for (case, icc) in [
+        (
+            "a tag without room for its code points",
+            edited(entry + 8, &8_u32.to_be_bytes()),
+        ),
+        (
+            "a profile that ends before the tag",
+            edited(0, &offset.to_be_bytes()),
+        ),
+        ("no profile signature", edited(36, b"none")),
+        ("a CMYK profile", edited(16, b"CMYK")),
+        (
+            "YCbCr matrix coefficients",
+            edited(usize::try_from(offset).unwrap() + 10, &[1]),
+        ),
+    ] {
+        assert_eq!(icc_cicp_primaries(&icc), None, "{case}");
+    }
+}
+
+fn hdrgm(properties: &[(&str, &[&str])]) -> Result<Metadata, Reason> {
+    let properties: Vec<XmpProperty> = properties
+        .iter()
+        .map(|(name, values)| {
+            let values = values.iter().map(|value| (*value).to_owned()).collect();
+            ((*name).to_owned(), values)
+        })
+        .collect();
+    Metadata::parse_hdrgm(&properties)
+}
+
+#[test]
+fn hdrgm_properties_map_to_metadata_with_the_ultra_hdr_defaults() {
+    // The properties of a Samsung Galaxy S24 Ultra photo, without the
+    // defaults it writes out.
+    let parsed = hdrgm(&[
+        ("Version", &["1.0"]),
+        ("GainMapMax", &["2.5"]),
+        ("HDRCapacityMax", &["2.3"]),
+    ])
+    .unwrap();
+    assert!(parsed.base_color_space);
+    assert_eq!(parsed.base_headroom, 0.0);
+    assert_eq!(parsed.alternate_headroom, 2.3);
+    for channel in parsed.channels {
+        assert_eq!(channel.gain_min, 0.0);
+        assert_eq!(channel.gain_max, 2.5);
+        assert_eq!(channel.exponent, 1.0);
+        assert_eq!(channel.base_offset, 1.0 / 64.0);
+        assert_eq!(channel.alternate_offset, 1.0 / 64.0);
+    }
+
+    // Per-channel values, an SDR offset for the base image and an HDR offset
+    // for the alternate image.
+    let parsed = hdrgm(&[
+        ("Version", &["1.0"]),
+        ("BaseRenditionIsHDR", &["False"]),
+        ("GainMapMin", &["-0.5", "0", "0.25"]),
+        ("GainMapMax", &["1", "2", "3"]),
+        ("Gamma", &["2", "1", "0.5"]),
+        ("OffsetSDR", &["0.5"]),
+        ("OffsetHDR", &["0.25"]),
+        ("HDRCapacityMin", &["0.5"]),
+        ("HDRCapacityMax", &["3"]),
+    ])
+    .unwrap();
+    assert_eq!(parsed.base_headroom, 0.5);
+    assert_eq!(parsed.channels[0].gain_min, -0.5);
+    assert_eq!(parsed.channels[2].gain_max, 3.0);
+    assert_eq!(parsed.channels[0].exponent, 0.5);
+    assert_eq!(parsed.channels[2].exponent, 2.0);
+    assert_eq!(parsed.channels[1].base_offset, 0.5);
+    assert_eq!(parsed.channels[1].alternate_offset, 0.25);
+}
+
+#[test]
+fn hdrgm_properties_reject_other_versions_hdr_bases_and_bad_values() {
+    let valid: &[(&str, &[&str])] = &[
+        ("Version", &["1.0"]),
+        ("GainMapMax", &["2"]),
+        ("HDRCapacityMax", &["2"]),
+    ];
+    assert!(hdrgm(valid).is_ok());
+    for (case, edit, reason) in [
+        (
+            "another version",
+            ("Version", &["2.0"][..]),
+            Reason::Unsupported,
+        ),
+        (
+            "an HDR base image",
+            ("BaseRenditionIsHDR", &["True"]),
+            Reason::Unsupported,
+        ),
+        (
+            "a word for a number",
+            ("GainMapMax", &["high"]),
+            Reason::Malformed,
+        ),
+        ("two values", ("Gamma", &["1", "2"]), Reason::Malformed),
+        ("zero gamma", ("Gamma", &["0"]), Reason::Malformed),
+        (
+            "a minimum above the maximum",
+            ("GainMapMin", &["3"]),
+            Reason::Malformed,
+        ),
+        (
+            "an infinite offset",
+            ("OffsetSDR", &["1e300"]),
+            Reason::Malformed,
+        ),
+        (
+            "an offset beyond f32",
+            ("OffsetHDR", &["1e40"]),
+            Reason::Malformed,
+        ),
+        (
+            "a negative offset",
+            ("OffsetSDR", &["-0.25"]),
+            Reason::Malformed,
+        ),
+        ("no number", ("HDRCapacityMax", &["NaN"]), Reason::Malformed),
+        (
+            "an infinite capacity",
+            ("HDRCapacityMax", &["inf"]),
+            Reason::Malformed,
+        ),
+        (
+            "a capacity per channel",
+            ("HDRCapacityMax", &["2", "2", "2"]),
+            Reason::Malformed,
+        ),
+        (
+            "a negative capacity",
+            ("HDRCapacityMin", &["-1"]),
+            Reason::Malformed,
+        ),
+        (
+            "equal capacities",
+            ("HDRCapacityMin", &["2"]),
+            Reason::Malformed,
+        ),
+    ] {
+        let mut properties = valid.to_vec();
+        properties.retain(|(name, _)| *name != edit.0);
+        properties.push(edit);
+        assert_eq!(hdrgm(&properties).err(), Some(reason), "{case}");
+    }
+    for required in ["Version", "GainMapMax", "HDRCapacityMax"] {
+        let mut properties = valid.to_vec();
+        properties.retain(|(name, _)| *name != required);
+        assert!(hdrgm(&properties).is_err(), "without {required}");
+    }
 }
 
 #[test]
@@ -497,10 +460,9 @@ fn gain_map_for(
     let base = BaseImage {
         width: base.0,
         height: base.1,
-        encoding: None,
+        profile: None,
         dynamic_range,
-        identity_orientation: true,
-        animated: false,
+        aligned: true,
     };
     GainMap::new(samples, &metadata, space, &base, base_rendition)
 }
@@ -680,7 +642,7 @@ fn channel_counts_of_map_and_parameters_broadcast_both_ways() {
 #[test]
 fn gains_apply_in_the_gain_color_space() {
     let space = || {
-        GainSpace::for_encoding(&rgb_encoding(JxlPrimaries::P3))
+        GainSpace::for_profile(&rgb_profile(JxlPrimaries::P3))
             .unwrap()
             .unwrap()
     };
@@ -710,7 +672,7 @@ fn gains_apply_in_the_gain_color_space() {
 
 #[test]
 fn extreme_parameters_and_pixels_stay_finite() {
-    let p3 = GainSpace::for_encoding(&rgb_encoding(JxlPrimaries::P3)).unwrap();
+    let p3 = GainSpace::for_profile(&rgb_profile(JxlPrimaries::P3)).unwrap();
 
     // A 2^120 gain on bright float samples saturates at the f16 range.
     let huge = channel(120.0, 120.0, 1.0, (0.0, 0.0));
@@ -742,31 +704,4 @@ fn extreme_parameters_and_pixels_stay_finite() {
     map.apply(&mut rgb, 0);
     assert_eq!(rgb[..2], [MAX_FINITE_F16, -MAX_FINITE_F16]);
     assert!(rgb[2].is_nan());
-}
-
-#[test]
-fn decompression_is_bounded_and_reports_corruption() {
-    // A stored Brotli stream: WBITS 16, then one uncompressed meta-block.
-    let data = b"gain map bundle";
-    let header = ((u32::try_from(data.len()).unwrap() - 1) << 4) | (1 << 20);
-    let mut stream = header.to_le_bytes()[..3].to_vec();
-    stream.extend_from_slice(data);
-    stream.push(3);
-
-    assert_eq!(
-        decompress_brotli(stream.as_slice(), data.len()).unwrap(),
-        data
-    );
-    assert_eq!(
-        decompress_brotli(stream.as_slice(), data.len() - 1),
-        Err(Reason::TooLarge)
-    );
-    assert_eq!(
-        decompress_brotli(&b"not brotli"[..], LIMIT),
-        Err(Reason::Malformed)
-    );
-    assert_eq!(
-        decompress_brotli(&stream[..stream.len() - 4], LIMIT),
-        Err(Reason::Malformed)
-    );
 }

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -20,8 +21,6 @@ pub enum DecodePurpose {
     Prefetch {
         /// Identifies the prefetch plan that should receive the completion.
         prefetch_generation: u64,
-        /// Preserves the neighbor's priority within that plan.
-        neighbor_index: u8,
         /// Maximum decoded bytes that may remain cached after the attempt.
         maximum_retained_bytes: u64,
     },
@@ -128,7 +127,7 @@ impl DecodeCoordinator {
         let decode = {
             let hdr_rendition = Arc::clone(&hdr_rendition);
             Arc::new(move |key: &ImageKey, maximum_retained_bytes| {
-                super::jxl::decode_file_for_key(key, limits, maximum_retained_bytes, &|| {
+                super::decode_file_for_key(key, limits, maximum_retained_bytes, &|| {
                     if hdr_rendition.load(Ordering::Relaxed) {
                         Rendition::Hdr
                     } else {
@@ -239,7 +238,6 @@ impl DecodeCoordinator {
         path: PathBuf,
         key: ImageKey,
         prefetch_generation: u64,
-        neighbor_index: u8,
         maximum_retained_bytes: u64,
     ) -> DecodeQueueDisposition {
         let (state, wake) = self.state.as_ref();
@@ -254,7 +252,6 @@ impl DecodeCoordinator {
             path,
             purpose: DecodePurpose::Prefetch {
                 prefetch_generation,
-                neighbor_index,
                 maximum_retained_bytes,
             },
         });
@@ -263,33 +260,21 @@ impl DecodeCoordinator {
         DecodeQueueDisposition::Queued
     }
 
-    /// Removes queued prefetches from older plans.
-    ///
-    /// Demand and active jobs are never canceled. The retained generation is
-    /// supplied by the session that owns the current prefetch plan.
-    pub fn cancel_queued_prefetches_except(&self, prefetch_generation: u64) {
+    /// Removes all queued work, which a new selection no longer needs. Active
+    /// jobs are never canceled.
+    pub fn cancel_queued(&self) {
         let (state, _) = self.state.as_ref();
         let mut state = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut retained = VecDeque::new();
-        let mut removed = Vec::new();
-        while let Some(job) = state.prefetch.pop_front() {
-            if matches!(
-                job.purpose,
-                DecodePurpose::Prefetch {
-                    prefetch_generation: generation,
-                    ..
-                } if generation == prefetch_generation
-            ) {
-                retained.push_back(job);
-            } else {
-                removed.push(job.key);
-            }
-        }
-        state.prefetch = retained;
-        for key in removed {
-            state.jobs.remove(&key);
+        let CoordinatorState {
+            demand,
+            prefetch,
+            jobs,
+            ..
+        } = &mut *state;
+        for job in demand.drain(..).chain(prefetch.drain(..)) {
+            jobs.remove(&job.key);
         }
     }
 
@@ -326,12 +311,10 @@ impl DecodeCoordinator {
                 .retain(|_, location| *location == JobLocation::Active);
         }
         wake.notify_one();
-        if self.thread.as_ref().is_some_and(JoinHandle::is_finished)
-            && let Some(thread) = self.thread.take()
+        if let Some(thread) = self.thread.take()
+            && thread.is_finished()
         {
             let _ = thread.join();
-        } else {
-            let _ = self.thread.take();
         }
     }
 }
@@ -381,7 +364,11 @@ fn run_decode_attempt(
     decode: &DecodeFunction,
 ) -> DecodeAttempt {
     let decode_started = Instant::now();
-    let result = decode(&job.key, maximum_retained_bytes);
+    // A panic must not end the only decode thread. The panic hook logs it.
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        decode(&job.key, maximum_retained_bytes)
+    }))
+    .unwrap_or_else(|_| Err(DecodeError::Decoder("the decoder crashed".into())));
     DecodeAttempt {
         job,
         result,
@@ -524,14 +511,14 @@ mod tests {
         )
         .unwrap();
 
-        coordinator.request_prefetch(PathBuf::from("p1"), key("p1"), 1, 0, 100);
+        coordinator.request_prefetch(PathBuf::from("p1"), key("p1"), 1, 100);
         assert_eq!(
             started_receiver
                 .recv_timeout(Duration::from_secs(1))
                 .unwrap(),
             PathBuf::from("p1")
         );
-        coordinator.request_prefetch(PathBuf::from("p2"), key("p2"), 1, 1, 100);
+        coordinator.request_prefetch(PathBuf::from("p2"), key("p2"), 1, 100);
         coordinator.request_demand(PathBuf::from("d1"), key("d1"), 1);
         release_sender.send(()).unwrap();
         assert_eq!(
@@ -558,6 +545,31 @@ mod tests {
     }
 
     #[test]
+    fn a_panicking_decode_fails_only_its_own_image() {
+        let (completion_sender, completion_receiver) = mpsc::channel();
+        let coordinator = DecodeCoordinator::spawn_with_functions(
+            Arc::new(|key: &ImageKey, _| {
+                assert_ne!(key.normalized_path, PathBuf::from("bad"));
+                failed_decode()
+            }),
+            Arc::new(move |completion| completion_sender.send(completion).unwrap()),
+        )
+        .unwrap();
+
+        for name in ["bad", "good"] {
+            coordinator.request_demand(PathBuf::from(name), key(name), 1);
+            let completion = completion_receiver
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap();
+            assert_eq!(completion.path, PathBuf::from(name));
+            assert_eq!(
+                matches!(completion.result, Err(DecodeError::Decoder(_))),
+                name == "bad"
+            );
+        }
+    }
+
+    #[test]
     fn queued_and_active_prefetches_are_promoted() {
         let (started_sender, started_receiver) = mpsc::channel();
         let (release_sender, release_receiver) = mpsc::channel();
@@ -574,7 +586,7 @@ mod tests {
         )
         .unwrap();
 
-        coordinator.request_prefetch(PathBuf::from("active"), key("active"), 1, 0, 100);
+        coordinator.request_prefetch(PathBuf::from("active"), key("active"), 1, 100);
         started_receiver
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
@@ -582,7 +594,7 @@ mod tests {
             coordinator.request_demand(PathBuf::from("active"), key("active"), 7),
             DecodeQueueDisposition::Promoted
         );
-        coordinator.request_prefetch(PathBuf::from("queued"), key("queued"), 1, 1, 100);
+        coordinator.request_prefetch(PathBuf::from("queued"), key("queued"), 1, 100);
         assert_eq!(
             coordinator.request_demand(PathBuf::from("queued"), key("queued"), 8),
             DecodeQueueDisposition::Promoted
@@ -646,7 +658,7 @@ mod tests {
         )
         .unwrap();
 
-        coordinator.request_prefetch(PathBuf::from("image"), key("image"), 1, 0, 1);
+        coordinator.request_prefetch(PathBuf::from("image"), key("image"), 1, 1);
         started_receiver
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
@@ -668,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_jobs_coalesce_and_prefetch_cancellation_updates_membership() {
+    fn duplicate_jobs_coalesce_and_cancellation_updates_membership() {
         let (started_sender, started_receiver) = mpsc::channel();
         let (release_sender, release_receiver) = mpsc::channel();
         let release_receiver = Arc::new(Mutex::new(release_receiver));
@@ -685,10 +697,29 @@ mod tests {
         .unwrap();
 
         let blocker = key("blocker");
-        coordinator.request_prefetch(PathBuf::from("blocker"), blocker.clone(), 1, 0, 100);
+        coordinator.request_prefetch(PathBuf::from("blocker"), blocker.clone(), 1, 100);
         started_receiver
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
+
+        let superseded = key("superseded");
+        coordinator.request_demand(PathBuf::from("superseded"), superseded.clone(), 2);
+        let canceled = key("canceled");
+        coordinator.request_prefetch(PathBuf::from("canceled"), canceled.clone(), 1, 100);
+        assert!(coordinator.contains(&superseded));
+        assert!(coordinator.contains(&canceled));
+
+        coordinator.cancel_queued();
+        assert!(coordinator.contains(&blocker));
+        assert!(!coordinator.contains(&superseded));
+        assert!(!coordinator.contains(&canceled));
+
+        let next = key("next");
+        coordinator.request_prefetch(PathBuf::from("next"), next.clone(), 2, 100);
+        assert_eq!(
+            coordinator.request_prefetch(PathBuf::from("next-duplicate"), next.clone(), 2, 50),
+            DecodeQueueDisposition::Coalesced
+        );
 
         let demand = key("demand");
         assert_eq!(
@@ -699,27 +730,6 @@ mod tests {
             coordinator.request_demand(PathBuf::from("demand-new"), demand.clone(), 9),
             DecodeQueueDisposition::Coalesced
         );
-        let canceled = key("canceled");
-        coordinator.request_prefetch(PathBuf::from("canceled"), canceled.clone(), 1, 1, 100);
-        let retained = key("retained");
-        coordinator.request_prefetch(PathBuf::from("retained"), retained.clone(), 2, 2, 100);
-        assert_eq!(
-            coordinator.request_prefetch(
-                PathBuf::from("retained-duplicate"),
-                retained.clone(),
-                2,
-                3,
-                50,
-            ),
-            DecodeQueueDisposition::Coalesced
-        );
-        assert!(coordinator.contains(&demand));
-        assert!(coordinator.contains(&canceled));
-        assert!(coordinator.contains(&retained));
-
-        coordinator.cancel_queued_prefetches_except(2);
-        assert!(!coordinator.contains(&canceled));
-        assert!(coordinator.contains(&retained));
 
         release_sender.send(()).unwrap();
         completion_receiver
@@ -749,13 +759,13 @@ mod tests {
             started_receiver
                 .recv_timeout(Duration::from_secs(1))
                 .unwrap(),
-            PathBuf::from("retained")
+            PathBuf::from("next")
         );
         release_sender.send(()).unwrap();
         completion_receiver
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
-        assert!(!coordinator.contains(&retained));
+        assert!(!coordinator.contains(&next));
         coordinator.shutdown();
     }
 
@@ -777,7 +787,7 @@ mod tests {
         .unwrap();
 
         let active = key("active");
-        coordinator.request_prefetch(PathBuf::from("active"), active, 1, 0, 100);
+        coordinator.request_prefetch(PathBuf::from("active"), active, 1, 100);
         started_receiver
             .recv_timeout(Duration::from_secs(1))
             .unwrap();
@@ -847,7 +857,7 @@ mod tests {
     fn the_selected_rendition_reaches_later_decodes() {
         use crate::decode::GainMapStatus;
 
-        let path = crate::test_utils::fixture_path("test_pattern-gain-map.jxl");
+        let path = crate::test_utils::fixture_path("jxl/pattern-gain-map.jxl");
         let key = ImageKey::from_path(&path).unwrap();
         let (completion_sender, completion_receiver) = mpsc::channel();
         let mut coordinator = DecodeCoordinator::spawn(

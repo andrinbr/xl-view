@@ -286,7 +286,10 @@ impl TileCache {
         let texture = create_tile_array_texture(device, capacity);
         // Presentation binds the complete array. Initialize it before the worker
         // starts so lazy zero-initialization cannot interleave with a tile upload.
-        initialize_tile_array_texture(device, queue, &texture);
+        {
+            let _submission_guard = lock_unpoisoned(&context.submission_lock);
+            initialize_tile_array_texture(device, queue, &texture);
+        }
         let tile_columns = source.tile_columns();
         let tile_rows = source.tile_rows();
         let coarse_downsample = source.coarse_downsample();
@@ -440,8 +443,7 @@ impl TileCache {
         }
     }
 
-    pub(super) fn process_completions(&mut self, queue: &wgpu::Queue) -> Result<bool, io::Error> {
-        let mut visual_change = false;
+    pub(super) fn process_completions(&mut self, queue: &wgpu::Queue) -> Result<(), io::Error> {
         let mut mapping_changed = false;
         loop {
             let result = match self.worker.as_ref().map(|worker| worker.results.try_recv()) {
@@ -460,7 +462,6 @@ impl TileCache {
                         self.mapping[usize_from_u32(job.logical_tile)] = job.slot;
                         self.last_used[slot] = self.epoch;
                         mapping_changed = true;
-                        visual_change = true;
                     }
                 }
                 TileWorkResult::Canceled(job) => self.release_loading_job(job),
@@ -476,7 +477,7 @@ impl TileCache {
             self.write_mapping(queue);
         }
         self.schedule_missing(queue, self.request_generation);
-        Ok(visual_change)
+        Ok(())
     }
 
     fn schedule_missing(&mut self, queue: &wgpu::Queue, generation: u64) {
@@ -627,8 +628,13 @@ impl TileWindow {
         Self {
             first_x: ((left / tile_size).floor() as u32).min(columns - 1),
             first_y: ((top / tile_size).floor() as u32).min(rows - 1),
-            last_x: ((right / tile_size).floor() as u32).min(columns - 1),
-            last_y: ((bottom / tile_size).floor() as u32).min(rows - 1),
+            // A tile that only touches the edge of the view is not visible.
+            last_x: ((right / tile_size).ceil() as u32)
+                .saturating_sub(1)
+                .min(columns - 1),
+            last_y: ((bottom / tile_size).ceil() as u32)
+                .saturating_sub(1)
+                .min(rows - 1),
         }
     }
 
@@ -792,7 +798,7 @@ impl TileCache {
         width: u32,
         height: u32,
     ) -> Self {
-        use super::mip::{encode_premultiplied_rgba16f_row, generate_linear_mips_for_layers};
+        use super::mip::{encode_rgba16f_row, generate_linear_mips_for_layers};
 
         assert!(height <= TILE_SIZE);
         assert_eq!(pixels.len(), usize::try_from(width * height * 4).unwrap());
@@ -836,7 +842,7 @@ impl TileCache {
                     source_row[tile_x * 4..tile_x * 4 + 4]
                         .copy_from_slice(&pixels[source_offset..source_offset + 4]);
                 }
-                encode_premultiplied_rgba16f_row(
+                encode_rgba16f_row(
                     &source_row,
                     &mut encoded_pixels[tile_y * extent * 8..(tile_y + 1) * extent * 8],
                 );

@@ -10,8 +10,8 @@
   </developer>
   <description>
     <p>
-      XL-View is a native HDR still-image viewer for Linux, Windows, and macOS.
-      It targets JPEG XL and handles large images such as panoramas.
+      XL-View is a native HDR still-image viewer for Linux, Windows, and macOS,
+      built for large images such as panoramas.
     </p>
     <ul>
       <li>HDR output: present images through BT.2100 PQ on HDR displays or sRGB on SDR displays. HDR images are tone-mapped when they exceed the display's available brightness range.</li>
@@ -36,6 +36,10 @@
   <url type="vcs-browser">https://github.com/andrinbr/xl-view</url>
   <provides>
     <mediatype>image/jxl</mediatype>
+    <mediatype>image/png</mediatype>
+    <mediatype>image/jpeg</mediatype>
+    <mediatype>image/tiff</mediatype>
+    <mediatype>image/x-exr</mediatype>
   </provides>
   <recommends>
     <control>keyboard</control>
@@ -50,12 +54,27 @@
   </branding>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/andrinbr/xl-view/v0.7.0/docs/screenshots/xl-view-example-image.png</image>
+      <image>https://raw.githubusercontent.com/andrinbr/xl-view/v0.8.0/docs/screenshots/xl-view-example-image.png</image>
       <caption>A large HDR panorama with the info sidebar open</caption>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.8.0" date="2026-12-25">
+      <url type="details">https://github.com/andrinbr/xl-view/releases/tag/v0.8.0</url>
+      <description>
+        <p>This release adds support for PNG, JPEG, TIFF, and OpenEXR images, makes JPEG XL decoding faster, and shows more image details in the info sidebar.</p>
+        <ul>
+          <li>Added support for PNG, JPEG, TIFF and OpenEXR images, including HDR PNGs and Ultra HDR images</li>
+          <li>Added support for CMYK images in JPEG XL, JPEG and TIFF files, and for spot colors in JPEG XL</li>
+          <li>Added more EXIF details to the info sidebar, such as location, exposure program and metering mode</li>
+          <li>Made JPEG XL decoding faster: images decode in 18-28% less time</li>
+          <li>Fixed images being too bright in HDR mode on macOS</li>
+          <li>Fixed folder navigation getting stuck on images that were deleted or fail to open</li>
+          <li>Fixed minor bugs</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-12-19">
       <url type="details">https://github.com/andrinbr/xl-view/releases/tag/v0.7.0</url>
       <description>

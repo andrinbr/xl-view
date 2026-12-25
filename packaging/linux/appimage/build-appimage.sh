@@ -22,15 +22,12 @@ mkdir -p "$package_dir" "$audit_dir"
 cd /work
 cargo build --release --locked
 
-# Stage the binary and desktop-ID alias where cargo-packager expects them.
+# Stage the binary where cargo-packager expects it.
 install -m 0755 \
     "$release_dir/xl-view" \
     "$package_dir/xl-view"
-ln -f \
-    "$package_dir/xl-view" \
-    "$package_dir/$APPLICATION_ID.bin"
 
-# Package the binaries and metadata as an AppImage.
+# Package the binary and metadata as an AppImage.
 APPIMAGE_EXTRACT_AND_RUN=1 LDAI_UPDATE_INFORMATION="$UPDATE_INFORMATION" cargo packager \
     --config "$PACKAGER_CONFIG" \
     --out-dir "$package_dir"
@@ -65,14 +62,18 @@ test "$("$appimage" --appimage-updateinformation)" = "$UPDATE_INFORMATION" \
     || { echo "AppImage update information is missing or wrong" >&2; exit 1; }
 
 # Check AppImage integration files and license payloads.
-test -e "$appdir/$APPLICATION_ID.desktop"
-test -f "$appdir/.DirIcon"
-test -f "$appdir/usr/share/icons/hicolor/512x512/apps/$APPLICATION_ID.png"
-test -f "$appdir/usr/share/icons/hicolor/scalable/apps/$APPLICATION_ID.svg"
-test -s "$license_dir/COPYRIGHT"
-test -s "$license_dir/LICENSE"
-test -s "$license_dir/THIRD-PARTY-LICENSES.html"
-test -s "$license_dir/AppImage-RUNTIME-LICENSE.txt"
+for file in \
+    "$appdir/$APPLICATION_ID.desktop" \
+    "$appdir/.DirIcon" \
+    "$appdir/usr/share/icons/hicolor/512x512/apps/$APPLICATION_ID.png" \
+    "$appdir/usr/share/icons/hicolor/scalable/apps/$APPLICATION_ID.svg" \
+    "$license_dir/COPYRIGHT" \
+    "$license_dir/LICENSE" \
+    "$license_dir/THIRD-PARTY-LICENSES.html" \
+    "$license_dir/AppImage-RUNTIME-LICENSE.txt"
+do
+    test -s "$file" || { echo "missing or empty file: $file" >&2; exit 1; }
+done
 
 # Validate desktop and AppStream metadata.
 desktop-file-validate "$desktop"

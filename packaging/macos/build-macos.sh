@@ -94,6 +94,14 @@ assert_equal "$(plutil -extract CFBundleShortVersionString raw "$plist")" \
     "$version" "bundle version"
 assert_equal "$(plutil -extract CFBundleDocumentTypes.0.CFBundleTypeExtensions.0 raw "$plist")" \
     "jxl" "document type extension"
+assert_equal "$(plutil -extract CFBundleDocumentTypes.1.CFBundleTypeExtensions.0 raw "$plist")" \
+    "png" "second document type extension"
+assert_equal "$(plutil -extract CFBundleDocumentTypes.2.CFBundleTypeExtensions.0 raw "$plist")" \
+    "jpg" "third document type extension"
+assert_equal "$(plutil -extract CFBundleDocumentTypes.3.CFBundleTypeExtensions.0 raw "$plist")" \
+    "tif" "fourth document type extension"
+assert_equal "$(plutil -extract CFBundleDocumentTypes.4.CFBundleTypeExtensions.0 raw "$plist")" \
+    "exr" "fifth document type extension"
 
 # Check the icon and license payloads.
 icon_file=$(plutil -extract CFBundleIconFile raw "$plist")

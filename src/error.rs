@@ -27,9 +27,6 @@ pub enum RuntimeError {
     #[error("failed to reconfigure the surface after resize: {0}")]
     SurfaceResize(#[source] GpuOperationError),
 
-    #[error("failed to reconfigure the surface after scale-factor change: {0}")]
-    SurfaceScaleFactor(#[source] GpuOperationError),
-
     #[error("failed to refresh the surface after moving outputs: {0}")]
     DisplayMove(#[source] GpuOperationError),
 
@@ -53,7 +50,6 @@ impl RuntimeError {
             Self::ImageInstall(_) => "image_install",
             Self::GpuInitialization(error) => error.category(),
             Self::SurfaceResize(_) => "surface_resize",
-            Self::SurfaceScaleFactor(_) => "surface_scale_factor",
             Self::DisplayMove(_) => "display_move",
             Self::DisplayFocus(_) => "display_focus",
             Self::DisplayChange(_) => "display_change",

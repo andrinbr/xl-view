@@ -14,9 +14,8 @@ use xl_view::decode::{
 use xl_view::units::milliseconds;
 
 use super::decoded_cache::{CachedDecodedImage, DecodedImageCache};
-use super::files::{
-    FolderDirection, FolderReadError, NeighborPaths, file_name, io_failure_reason, open_failure,
-};
+use super::files::{file_name, io_failure_reason, open_failure};
+use super::folder::{FolderDirection, FolderPosition, FolderReadError, NeighborPaths};
 use super::info::{DecodeTiming, LoadedImageSummary};
 use crate::ui::Notice;
 
@@ -35,11 +34,10 @@ trait DecodeQueue {
         path: PathBuf,
         key: ImageKey,
         prefetch_generation: u64,
-        neighbor_index: u8,
         maximum_retained_bytes: u64,
     ) -> DecodeQueueDisposition;
 
-    fn cancel_queued_prefetches_except(&self, prefetch_generation: u64);
+    fn cancel_queued(&self);
     fn contains(&self, key: &ImageKey) -> bool;
     fn set_rendition(&self, rendition: Rendition);
     fn shutdown(&mut self);
@@ -60,7 +58,6 @@ impl DecodeQueue for DecodeCoordinator {
         path: PathBuf,
         key: ImageKey,
         prefetch_generation: u64,
-        neighbor_index: u8,
         maximum_retained_bytes: u64,
     ) -> DecodeQueueDisposition {
         DecodeCoordinator::request_prefetch(
@@ -68,13 +65,12 @@ impl DecodeQueue for DecodeCoordinator {
             path,
             key,
             prefetch_generation,
-            neighbor_index,
             maximum_retained_bytes,
         )
     }
 
-    fn cancel_queued_prefetches_except(&self, prefetch_generation: u64) {
-        DecodeCoordinator::cancel_queued_prefetches_except(self, prefetch_generation);
+    fn cancel_queued(&self) {
+        DecodeCoordinator::cancel_queued(self);
     }
 
     fn contains(&self, key: &ImageKey) -> bool {
@@ -111,16 +107,19 @@ pub(super) struct ImageSession {
     decoded_image: Option<Arc<DecodedImage>>,
     loaded_image: Option<LoadedImageSummary>,
     navigation_generation: u64,
+    /// The file that navigation chose last, until an image is installed. The
+    /// next step continues from it. So quick steps add up, and a file that
+    /// fails to open does not block the files behind it.
+    navigation_path: Option<PathBuf>,
     pending_open: Option<ImageOpenContext>,
     prefetch_generation: u64,
     prefetch_plan: Option<PrefetchPlan>,
     rendition: Rendition,
     /// Stops retrying a swap of the shown image after it failed once.
     rendition_swap_failed: bool,
+    /// The direction of a folder search that is still running.
+    searching: Option<FolderDirection>,
     selection_generation: u64,
-    /// What is in progress, such as opening a file. Only the window title
-    /// shows it.
-    status_message: Option<String>,
     /// Waits here until the UI takes it.
     notice: Option<Notice>,
 }
@@ -177,14 +176,12 @@ struct PrefetchPlan {
     direction: Option<FolderDirection>,
     remaining: VecDeque<PathBuf>,
     protected: Vec<ImageKey>,
-    next_neighbor_index: u8,
 }
 
 #[derive(Debug)]
 struct PrefetchCandidate {
     path: PathBuf,
     generation: u64,
-    neighbor_index: u8,
     protected: Vec<ImageKey>,
 }
 
@@ -197,12 +194,9 @@ enum PrefetchStep {
 impl PrefetchPlan {
     fn pop_candidate(&mut self) -> Option<PrefetchCandidate> {
         let path = self.remaining.pop_front()?;
-        let neighbor_index = self.next_neighbor_index;
-        self.next_neighbor_index = self.next_neighbor_index.saturating_add(1);
         Some(PrefetchCandidate {
             path,
             generation: self.generation,
-            neighbor_index,
             protected: self.protected.clone(),
         })
     }
@@ -247,12 +241,6 @@ impl PendingImageInstall {
     }
 }
 
-pub(super) enum SelectionEffect {
-    Install(PendingImageInstall),
-    Pending,
-    StatusChanged,
-}
-
 pub(super) enum DecodeEffect {
     Install(PendingImageInstall),
     StatusChanged,
@@ -267,7 +255,7 @@ pub(super) struct NavigationRequest {
 
 pub(super) enum NavigationEffect {
     Select {
-        path: PathBuf,
+        position: FolderPosition,
         direction: FolderDirection,
     },
     StatusChanged,
@@ -307,13 +295,14 @@ impl ImageSession {
             decoded_image: None,
             loaded_image: None,
             navigation_generation: 0,
+            navigation_path: None,
             pending_open: None,
             prefetch_generation: 0,
             prefetch_plan: None,
             rendition: Rendition::Sdr,
             rendition_swap_failed: false,
+            searching: None,
             selection_generation: 0,
-            status_message: None,
             notice: None,
         }
     }
@@ -374,20 +363,25 @@ impl ImageSession {
         });
     }
 
+    /// Returns the image if it is cached and ready to install. Otherwise it is
+    /// being decoded, or a notice says why it cannot be opened.
     pub(super) fn select_path(
         &mut self,
         path: PathBuf,
         direction: Option<FolderDirection>,
-    ) -> SelectionEffect {
+    ) -> Option<PendingImageInstall> {
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
+        self.searching = None;
+        // Any other file, such as a dropped one, moves navigation only once it
+        // is shown. Without a shown image it is the only place to start from.
+        self.navigation_path =
+            (direction.is_some() || self.current_path.is_none()).then(|| path.clone());
         self.cancel_pending_presentation();
         self.selection_generation = self.selection_generation.wrapping_add(1);
         self.prefetch_generation = self.prefetch_generation.wrapping_add(1);
         self.prefetch_plan = None;
-        self.decode_queue
-            .cancel_queued_prefetches_except(self.prefetch_generation);
+        self.decode_queue.cancel_queued();
         let generation = self.selection_generation;
-        let display_name = file_name(&path);
         let started = Instant::now();
         let key = match ImageKey::from_path(&path) {
             Ok(key) => key,
@@ -400,9 +394,10 @@ impl ImageSession {
                     %error,
                     "failed to identify image source"
                 );
-                self.fail(open_failure(&path, decode_failure_reason(&error)));
+                let reason = decode_failure_reason(&error);
+                self.notify(Notice::error(open_failure(&path, &reason)));
                 self.pending_open = None;
-                return SelectionEffect::StatusChanged;
+                return None;
             }
         };
         let context = ImageOpenContext {
@@ -427,7 +422,7 @@ impl ImageSession {
                 "decoded image cache hit"
             );
             self.pending_open = None;
-            SelectionEffect::Install(PendingImageInstall {
+            Some(PendingImageInstall {
                 cached: image,
                 context,
                 cache_hit: true,
@@ -443,8 +438,7 @@ impl ImageSession {
                 "queued image demand"
             );
             self.pending_open = Some(context);
-            self.status_message = Some(format!("Opening {display_name}…"));
-            SelectionEffect::Pending
+            None
         }
     }
 
@@ -510,9 +504,9 @@ impl ImageSession {
         self.decoded_cache.commit_current(key.clone(), cached);
         self.current_key = Some(key.clone());
         self.current_path = Some(path.clone());
+        self.navigation_path = None;
         self.loaded_image = Some(summary);
         self.rendition_swap_failed = false;
-        self.status_message = None;
         self.current_image_presentation =
             ImagePresentationState::Pending(Some(PendingPresentation {
                 cache_hit,
@@ -533,15 +527,16 @@ impl ImageSession {
         if install.context.rendition_swap {
             self.fail_rendition_swap(install.path());
         } else {
-            self.fail(format!("Failed to display {}", file_name(install.path())));
+            self.notify(Notice::error(format!(
+                "Failed to display {}",
+                file_name(install.path())
+            )));
         }
         self.cancel_pending_presentation();
     }
 
     /// The shown image stays, in the rendition for the previous display. No
-    /// swap is tried again until the display changes. The progress in the
-    /// title is left alone, as a swap shows none and a search for the next
-    /// image may be in progress.
+    /// swap is tried again until the display changes.
     fn fail_rendition_swap(&mut self, path: &Path) {
         self.rendition_swap_failed = true;
         self.notify(Notice::error(format!(
@@ -562,8 +557,7 @@ impl ImageSession {
         direction: Option<FolderDirection>,
     ) {
         self.prefetch_generation = self.prefetch_generation.wrapping_add(1);
-        self.decode_queue
-            .cancel_queued_prefetches_except(self.prefetch_generation);
+        self.decode_queue.cancel_queued();
         if self.decoded_cache.available_for_prefetch(&[]) == 0 {
             self.prefetch_plan = None;
             return;
@@ -576,7 +570,6 @@ impl ImageSession {
             direction,
             remaining: VecDeque::new(),
             protected: Vec::new(),
-            next_neighbor_index: 0,
         });
     }
 
@@ -676,7 +669,6 @@ impl ImageSession {
         let PrefetchCandidate {
             path,
             generation,
-            neighbor_index,
             protected,
         } = candidate;
         let key = match ImageKey::from_path(&path) {
@@ -703,18 +695,13 @@ impl ImageSession {
             self.prefetch_plan = None;
             return PrefetchStep::Stop;
         }
-        let disposition = self.decode_queue.request_prefetch(
-            path.clone(),
-            key,
-            generation,
-            neighbor_index,
-            available,
-        );
+        let disposition =
+            self.decode_queue
+                .request_prefetch(path.clone(), key, generation, available);
         tracing::debug!(
             path = %path.display(),
             purpose = "prefetch",
             prefetch_generation = generation,
-            neighbor_index,
             maximum_retained_bytes = available,
             ?disposition,
             "queued neighbor prefetch"
@@ -730,17 +717,19 @@ impl ImageSession {
         &mut self,
         direction: FolderDirection,
     ) -> Option<NavigationRequest> {
-        let Some(current_path) = self.current_path.clone() else {
+        // If the chosen file was deleted, continue from the shown image.
+        let chosen_path = self.navigation_path.as_ref().filter(|path| path.is_file());
+        let Some(source_path) = chosen_path.or(self.current_path.as_ref()).cloned() else {
             self.notify(Notice::info("Open an image first"));
             return None;
         };
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
         let generation = self.navigation_generation;
-        self.status_message = Some(format!("Looking for the {} image…", direction.as_str()));
+        self.searching = Some(direction);
         Some(NavigationRequest {
             generation,
             direction,
-            source_path: current_path,
+            source_path,
         })
     }
 
@@ -758,7 +747,8 @@ impl ImageSession {
         // The error is about the thread, not the folder, so only the log
         // shows it.
         if request.generation == self.navigation_generation {
-            self.fail("Failed to inspect the image folder".to_owned());
+            self.searching = None;
+            self.notify(Notice::error("Failed to inspect the image folder"));
         }
     }
 
@@ -767,16 +757,18 @@ impl ImageSession {
         generation: u64,
         direction: FolderDirection,
         source_path: &Path,
-        result: Result<Option<PathBuf>, FolderReadError>,
+        result: Result<Option<FolderPosition>, FolderReadError>,
     ) -> NavigationEffect {
         if generation != self.navigation_generation {
             return NavigationEffect::None;
         }
+        self.searching = None;
         match result {
-            Ok(Some(path)) => NavigationEffect::Select { path, direction },
+            Ok(Some(position)) => NavigationEffect::Select {
+                position,
+                direction,
+            },
             Ok(None) => {
-                // The search is over, so its progress goes from the title.
-                self.status_message = None;
                 self.notify(Notice::info(format!(
                     "No {} image in this folder",
                     direction.as_str()
@@ -790,10 +782,10 @@ impl ImageSession {
                     %error,
                     "failed to inspect the image folder"
                 );
-                self.fail(format!(
+                self.notify(Notice::error(format!(
                     "Failed to inspect the image folder: {}",
                     error.reason()
-                ));
+                )));
                 NavigationEffect::StatusChanged
             }
         }
@@ -809,13 +801,11 @@ impl ImageSession {
             } => self.handle_demand_decode_completion(completion, selection_generation),
             DecodePurpose::Prefetch {
                 prefetch_generation,
-                neighbor_index,
                 maximum_retained_bytes,
             } => {
                 self.handle_prefetch_decode_completion(
                     completion,
                     prefetch_generation,
-                    neighbor_index,
                     maximum_retained_bytes,
                 );
                 DecodeEffect::None
@@ -924,7 +914,6 @@ impl ImageSession {
         &mut self,
         completion: DecodeCompletion,
         prefetch_generation: u64,
-        neighbor_index: u8,
         maximum_retained_bytes: u64,
     ) {
         let Some(plan) = self.prefetch_plan.as_ref() else {
@@ -954,7 +943,6 @@ impl ImageSession {
                     path = %completion.path.display(),
                     purpose = "prefetch",
                     prefetch_generation,
-                    neighbor_index,
                     maximum_retained_bytes,
                     decode_ms = milliseconds(completion.decode_time),
                     admitted,
@@ -966,7 +954,6 @@ impl ImageSession {
                     path = %completion.path.display(),
                     purpose = "prefetch",
                     prefetch_generation,
-                    neighbor_index,
                     maximum_retained_bytes,
                     decode_ms = milliseconds(completion.decode_time),
                     %error,
@@ -995,7 +982,8 @@ impl ImageSession {
             "image decode failed"
         );
         self.pending_open = None;
-        self.fail(open_failure(path, decode_failure_reason(error)));
+        let reason = decode_failure_reason(error);
+        self.notify(Notice::error(open_failure(path, &reason)));
         self.cancel_pending_presentation();
     }
 
@@ -1011,20 +999,21 @@ impl ImageSession {
         self.current_path.as_deref()
     }
 
-    pub(super) fn status_message(&self) -> Option<&str> {
-        self.status_message.as_deref()
+    /// What is in progress, for the window title. A rendition swap is not
+    /// shown, because the picture stays the same.
+    pub(super) fn status_message(&self) -> Option<String> {
+        if let Some(direction) = self.searching {
+            return Some(format!("Looking for the {} image…", direction.as_str()));
+        }
+        self.pending_open
+            .as_ref()
+            .filter(|open| !open.rendition_swap)
+            .map(|open| format!("Opening {}…", file_name(&open.path)))
     }
 
     /// Shows `notice` in a toast, in place of any notice not yet taken.
     pub(super) fn notify(&mut self, notice: Notice) {
         self.notice = Some(notice);
-    }
-
-    /// Ends what is in progress with an error. The title no longer shows the
-    /// progress, and the error shows in a toast.
-    fn fail(&mut self, error: String) {
-        self.status_message = None;
-        self.notify(Notice::error(error));
     }
 
     /// The notice for the UI to show, once.
@@ -1075,15 +1064,17 @@ fn ordered_neighbor_paths(
 }
 
 /// A short reason for a failed open, for a toast. It follows the wording of
-/// the error's own message, without paths and sizes. The log keeps the full
-/// error.
-fn decode_failure_reason(error: &DecodeError) -> &'static str {
-    match error {
+/// the error's own message, without paths and sizes. A decoder's message shows
+/// as it is, because it tells a damaged file from one with an unsupported
+/// feature. The log keeps the full error.
+fn decode_failure_reason(error: &DecodeError) -> String {
+    let reason = match error {
         DecodeError::SourceMetadata { source, .. } | DecodeError::Read { source, .. } => {
             io_failure_reason(source)
         }
         DecodeError::SourceChanged { .. } => "the file changed while it was being opened",
-        DecodeError::Decoder(_) => "invalid or unsupported JPEG XL data",
+        DecodeError::Decoder(source) => return source.to_string(),
+        DecodeError::UnsupportedFormat => "unsupported image format",
         DecodeError::DecoderMemoryLimit { .. }
         | DecodeError::OutputMemoryLimit { .. }
         | DecodeError::PrefetchTooLarge { .. } => "memory limit exceeded",
@@ -1097,7 +1088,8 @@ fn decode_failure_reason(error: &DecodeError) -> &'static str {
         DecodeError::NonFiniteOutput => "color conversion failed",
         DecodeError::UnsupportedColorProfile(_) => "unsupported color profile",
         DecodeError::Canceled => "decoding was canceled",
-    }
+    };
+    reason.to_owned()
 }
 
 #[cfg(test)]

@@ -70,7 +70,7 @@ struct Fixture {
 
 impl Fixture {
     fn load() -> Self {
-        let container = fixture_bytes("test_pattern-gain-map.jxl");
+        let container = fixture_bytes("jxl/pattern-gain-map.jxl");
         let boxes = boxes(&container);
         let bundle = boxes
             .iter()
@@ -218,7 +218,7 @@ fn hdr_rendition_reconstructs_the_hlg_pattern() {
     assert!((peak - 1_000.0).abs() < 10.0, "measured peak {peak}");
 
     // The 8-bit gain map spans four stops, so one code is 0.016 stops.
-    let reference = decode_memory(&fixture_bytes("test_pattern-HLG.jxl"), limits()).unwrap();
+    let reference = decode_memory(&fixture_bytes("jxl/pattern-hlg.jxl"), limits()).unwrap();
     let error = max_stops_between(&hdr, &reference);
     assert!(error < 0.03, "{error} stops from the HLG pattern");
 }
@@ -248,7 +248,7 @@ fn hdr_base_images_reconstruct_their_sdr_image() {
     let mut bundle = fixture.bundle.clone();
     Fixture::swap_headrooms(&mut bundle);
     let gain_map = boxed(*b"jhgm", &bundle);
-    for name in ["test_pattern-HLG.jxl", "test_pattern-linear.jxl"] {
+    for name in ["jxl/pattern-hlg.jxl", "jxl/pattern-linear.jxl"] {
         let image = fixture_bytes(name);
         let hdr_base = decode_memory(&image, limits()).unwrap();
         let bytes = with_trailing_box(&image, &gain_map);
@@ -306,7 +306,7 @@ fn pq_base_images_divide_by_a_constant_gain() {
     }
     let gain_map = boxed(*b"jhgm", &bundle);
     let divisor = 2.3_f32.exp2();
-    for name in ["ramp-pq-1000.jxl", "hdr-vardct-PQ.jxl"] {
+    for name in ["jxl/ramp-pq-1000.jxl", "jxl/hdr-p3-pq-xyb.jxl"] {
         let image = fixture_bytes(name);
         let hdr_base = decode_memory(&image, limits()).unwrap();
         let bytes = with_trailing_box(&image, &gain_map);
@@ -460,22 +460,22 @@ fn unusable_gain_map_images_and_boxes_fall_back_to_the_base_image() {
         ),
         (
             "rotated gain map image",
-            with_codestream(&fixture_bytes("oriented.jxl")),
+            with_codestream(&fixture_bytes("jxl/orientation-6.jxl")),
             GainMapSkipReason::Unsupported,
         ),
         (
             "gain map image with alpha",
-            with_codestream(&fixture_bytes("alpha.jxl")),
+            with_codestream(&fixture_bytes("jxl/alpha.jxl")),
             GainMapSkipReason::Unsupported,
         ),
         (
             "animated gain map image",
-            with_codestream(&fixture_bytes("animation.jxl")),
+            with_codestream(&fixture_bytes("jxl/animation-hidden-frame.jxl")),
             GainMapSkipReason::Unsupported,
         ),
         (
             "gain map image decoded to another profile",
-            with_codestream(&fixture_bytes("icc-vardct.jxl")),
+            with_codestream(&fixture_bytes("jxl/icc-xyb.jxl")),
             GainMapSkipReason::UnsupportedProfile,
         ),
         (
@@ -533,13 +533,12 @@ fn broken_container_framing_still_fails_the_decode() {
 fn unsupported_base_images_keep_their_own_pixels() {
     let gain_map = boxed(*b"jhgm", &Fixture::load().bundle);
     for (name, reason) in [
-        ("test_pattern-PQ.jxl", GainMapSkipReason::Unsupported),
-        ("test_pattern-HLG.jxl", GainMapSkipReason::Unsupported),
-        ("linear-bt2020.jxl", GainMapSkipReason::Unsupported),
-        ("oriented.jxl", GainMapSkipReason::Unsupported),
-        ("grayscale.jxl", GainMapSkipReason::UnsupportedProfile),
-        ("icc.jxl", GainMapSkipReason::UnsupportedProfile),
-        ("icc-vardct.jxl", GainMapSkipReason::UnsupportedProfile),
+        ("jxl/pattern-pq.jxl", GainMapSkipReason::Unsupported),
+        ("jxl/pattern-hlg.jxl", GainMapSkipReason::Unsupported),
+        ("jxl/linear-bt2020.jxl", GainMapSkipReason::Unsupported),
+        ("jxl/orientation-6.jxl", GainMapSkipReason::Unsupported),
+        ("jxl/grayscale.jxl", GainMapSkipReason::UnsupportedProfile),
+        ("jxl/icc-xyb.jxl", GainMapSkipReason::UnsupportedProfile),
     ] {
         let image = fixture_bytes(name);
         let base = decode_memory(&image, limits()).unwrap();
@@ -550,7 +549,7 @@ fn unsupported_base_images_keep_their_own_pixels() {
 #[test]
 fn animations_keep_their_first_frame() {
     let gain_map = boxed(*b"jhgm", &Fixture::load().bundle);
-    let animation = fixture_bytes("animation-multi-frame.jxl");
+    let animation = fixture_bytes("jxl/animation.jxl");
     let base = decode_memory(&animation, limits()).unwrap();
 
     let mut early = SIGNATURE.to_vec();
@@ -627,7 +626,7 @@ fn assert_gains_applied_in_srgb(actual: &DecodedImage, base: &DecodedImage, case
 #[test]
 fn gains_apply_in_the_base_images_color_space() {
     let fixture = Fixture::load();
-    let image = fixture_bytes("test_pattern-sRGB.jxl");
+    let image = fixture_bytes("jxl/pattern-srgb.jxl");
     let base = decode_memory(&image, limits()).unwrap();
     let decoded = decode_memory(
         &with_trailing_box(&image, &boxed(*b"jhgm", &fixture.bundle)),
@@ -640,6 +639,18 @@ fn gains_apply_in_the_base_images_color_space() {
     ));
     assert!(decoded.hdr_source);
     assert_gains_applied_in_srgb(&decoded, &base, "sRGB base image");
+
+    // A base image with a matrix ICC profile, here Adobe RGB, applies it too.
+    let image = fixture_bytes("jxl/icc.jxl");
+    let decoded = decode_memory(
+        &with_trailing_box(&image, &boxed(*b"jhgm", &fixture.bundle)),
+        limits(),
+    )
+    .unwrap();
+    assert!(matches!(
+        decoded.gain_map,
+        Some(GainMapStatus::Applied { .. })
+    ));
 }
 
 #[test]
@@ -678,7 +689,7 @@ fn gains_apply_in_the_alternate_color_space_when_requested() {
 fn smaller_and_single_channel_gain_map_images_are_resampled() {
     let fixture = Fixture::load();
     let base = decode_memory(&fixture.base, limits()).unwrap();
-    for name in ["grayscale.jxl", "linear-bt2020.jxl", "icc.jxl"] {
+    for name in ["jxl/grayscale.jxl", "jxl/linear-bt2020.jxl", "jxl/icc.jxl"] {
         let bundle = fixture.bundle_with_codestream(&fixture_bytes(name));
         let decoded = decode_memory(&fixture.with(&[boxed(*b"jhgm", &bundle)]), limits()).unwrap();
         assert!(
@@ -696,4 +707,172 @@ fn smaller_and_single_channel_gain_map_images_are_resampled() {
             );
         }
     }
+}
+
+/// Largest error relative to `expected`, with a floor that keeps the error of
+/// 8-bit samples near black small.
+fn max_relative_error(actual: &DecodedImage, expected: &DecodedImage) -> f32 {
+    pixels(actual)
+        .iter()
+        .zip(pixels(expected))
+        .map(|(actual, expected)| (actual - expected).abs() / (expected.abs() + 0.02))
+        .fold(0.0, f32::max)
+}
+
+#[test]
+fn jpeg_gain_maps_reconstruct_like_the_jpeg_xl_fixture() {
+    let container = Fixture::load().container;
+    // Read from a file, which takes another input than memory.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/jpeg/pattern-gain-map.jpg");
+    let hdr = decode_file(&path, limits()).unwrap();
+    assert_eq!(
+        hdr.gain_map,
+        Some(GainMapStatus::Applied {
+            base: Rendition::Sdr,
+            headroom_stops: 2.3
+        })
+    );
+    assert!(hdr.hdr_source);
+    // The base image and the gain map are 8-bit JPEGs, each within two codes
+    // of the lossless JPEG XL samples.
+    let reference = decode_memory(&container, limits()).unwrap();
+    let error = max_relative_error(&hdr, &reference);
+    assert!(error < 0.08, "HDR: {error}");
+
+    let bytes = fixture_bytes("jpeg/pattern-gain-map.jpg");
+    let sdr = decode_memory_with_rendition(&bytes, limits(), Rendition::Sdr).unwrap();
+    assert_eq!(sdr.gain_map, Some(SDR_BASE_AVAILABLE));
+    assert!(!sdr.hdr_source);
+    let reference = decode_memory_with_rendition(&container, limits(), Rendition::Sdr).unwrap();
+    let error = max_relative_error(&sdr, &reference);
+    assert!(error < 0.08, "SDR: {error}");
+
+    for name in [
+        // The same parameters as Ultra HDR XMP,
+        "jpeg/pattern-gain-map-xmp.jpg",
+        // with XMP of other parameters, which the ISO 21496-1 segment outranks,
+        // and gains in the alternate color space, which a LUT profile names
+        // only by its CICP tag. It is BT.2020 like the base image,
+        "jpeg/pattern-gain-map-both.jpg",
+        // and both images stored turned back for EXIF orientation 6, which
+        // the gain map follows. Turning blocks of 8x8 pixels loses nothing
+        // here, so the pixels are identical.
+        "jpeg/pattern-gain-map-orientation-6.jpg",
+    ] {
+        let decoded = decode_memory(&fixture_bytes(name), limits()).unwrap();
+        assert_eq!(decoded.gain_map, hdr.gain_map, "{name}");
+        assert_eq!(pixels(&decoded), pixels(&hdr), "{name}");
+    }
+
+    // Incomplete XMP packets and a padded marker do not hide the packet that
+    // describes the gain map, which is the first segment of both images.
+    let bytes = fixture_bytes("jpeg/pattern-gain-map-xmp.jpg");
+    let gain_map = bytes
+        .windows(4)
+        .rposition(|bytes| bytes == b"\xff\xd8\xff\xe1")
+        .unwrap();
+    let mut incomplete = b"\xff\xe1\0\0http://ns.adobe.com/xap/1.0/\0\
+        <rdf:RDF xmlns:rdf='http://www.w3.org/1999/02/22-rdf-syntax-ns#'>\
+        <rdf:Description xmlns:hdrgm='http://ns.adobe.com/hdr-gain-map/1.0/' hdrgm:Gamma='1'/>\
+        </rdf:RDF>"
+        .to_vec();
+    incomplete[3] = u8::try_from(incomplete.len() - 2).unwrap();
+    let surround = |image: &[u8]| {
+        let (start, rest) = image.split_at(2);
+        let (packet, rest) = rest.split_at(2 + usize::from(u16::from_be_bytes([rest[2], rest[3]])));
+        [start, b"\xff", &incomplete, packet, &incomplete, rest].concat()
+    };
+    let mut surrounded = surround(&bytes[..gain_map]);
+    // The MPF index holds the size of the gain map image.
+    let size_of = |image: &[u8]| u32::try_from(image.len()).unwrap().to_be_bytes();
+    let size = size_of(&bytes[gain_map..]);
+    let at = surrounded
+        .windows(4)
+        .position(|bytes| bytes == size)
+        .unwrap();
+    let gain_map = surround(&bytes[gain_map..]);
+    surrounded[at..at + 4].copy_from_slice(&size_of(&gain_map));
+    surrounded.extend(gain_map);
+    let decoded = decode_memory(&surrounded, limits()).unwrap();
+    assert_eq!(decoded.gain_map, hdr.gain_map);
+}
+
+#[test]
+fn unusable_jpeg_gain_maps_fall_back_to_the_base_image() {
+    let bytes = fixture_bytes("jpeg/pattern-gain-map.jpg");
+    let base = decode_memory_with_rendition(&bytes, limits(), Rendition::Sdr).unwrap();
+    let urn = b"urn:iso:std:iso:ts:21496:-1\0";
+    let find = |needle: &[u8], from: usize| {
+        from + bytes[from..]
+            .windows(needle.len())
+            .position(|window| window == needle)
+            .unwrap()
+    };
+    let edited = |at: usize, value: u8| {
+        let mut edited = bytes.clone();
+        edited[at] = value;
+        edited
+    };
+    let primary_urn = find(urn, 0);
+    let map_urn = find(urn, primary_urn + 1);
+    for (case, bytes, reason) in [
+        (
+            "gain map image cut off",
+            bytes[..bytes.len() - 100].to_vec(),
+            GainMapSkipReason::Malformed,
+        ),
+        (
+            "no MPF index",
+            edited(find(b"MPF\0", 0), b'X'),
+            GainMapSkipReason::Malformed,
+        ),
+        (
+            "newer ISO 21496-1 version",
+            edited(map_urn + urn.len() + 1, 1),
+            GainMapSkipReason::Unsupported,
+        ),
+    ] {
+        assert_falls_back(&bytes, &base, reason, case);
+    }
+
+    // An ISO 21496-1 segment of a later version gives way to the XMP of the
+    // same gain map, here with 4 stops of headroom.
+    let both = fixture_bytes("jpeg/pattern-gain-map-both.jpg");
+    let mut later = both.clone();
+    let map_urn = both
+        .windows(urn.len())
+        .enumerate()
+        .filter(|(_, window)| window == urn)
+        .nth(1)
+        .unwrap()
+        .0;
+    later[map_urn + urn.len() + 1] = 1;
+    let decoded = decode_memory(&later, limits()).unwrap();
+    assert_eq!(
+        decoded.gain_map,
+        Some(GainMapStatus::Applied {
+            base: Rendition::Sdr,
+            headroom_stops: 4.0
+        })
+    );
+
+    // A primary image of another Ultra HDR version announces nothing that
+    // XL-View reads.
+    let mut xmp = fixture_bytes("jpeg/pattern-gain-map-xmp.jpg");
+    let version = b"hdrgm:Version=\"1.0\"";
+    let at = xmp
+        .windows(version.len())
+        .position(|window| window == version)
+        .unwrap();
+    xmp[at + version.len() - 4] = b'2';
+    let other_version = decode_memory(&xmp, limits()).unwrap();
+    assert_eq!(other_version.gain_map, None);
+    assert_eq!(pixels(&other_version), pixels(&base));
+
+    // Without the announcement in the primary image, the gain map is not
+    // looked for, as in camera files with MPF previews.
+    let unannounced = decode_memory(&edited(primary_urn, b'x'), limits()).unwrap();
+    assert_eq!(unannounced.gain_map, None);
+    assert_eq!(pixels(&unannounced), pixels(&base));
 }

@@ -2,7 +2,7 @@
 
 use std::fmt::Write as _;
 
-use exif::{Error as ExifError, Exif, In, Tag, Value};
+use exif::{Error as ExifError, In, Tag, Value};
 use quick_xml::NsReader;
 use quick_xml::escape::unescape;
 use quick_xml::events::Event;
@@ -16,7 +16,7 @@ const MAX_TEXT_CHARACTERS: usize = 256;
 pub(crate) const MAX_METADATA_BYTES: usize = mib_to_usize_bytes(16);
 const XMP_BASIC_NAMESPACE: &str = "http://ns.adobe.com/xap/1.0/";
 
-/// Common fields parsed from an EXIF payload capped at 16 MiB.
+/// EXIF fields of an image, or the matching attributes of an EXR file.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ExifMetadata {
     pub aperture_f_number: Option<f64>,
@@ -24,22 +24,73 @@ pub struct ExifMetadata {
     pub camera_make: Option<String>,
     pub camera_model: Option<String>,
     pub captured_at: Option<String>,
+    /// The UTC offset of `captured_at`, such as "+02:00".
+    pub captured_at_offset: Option<String>,
     pub copyright: Option<String>,
     pub exposure_bias_ev: Option<f64>,
+    pub exposure_program: Option<u32>,
     pub exposure_time_seconds: Option<f64>,
+    /// Bit flags. The lowest bit is set if the flash fired.
+    pub flash: Option<u32>,
+    pub focal_length_35mm_equivalent: Option<u32>,
     pub focal_length_mm: Option<f64>,
     pub iso_speed: Option<u32>,
     pub lens_make: Option<String>,
     pub lens_model: Option<String>,
+    pub location: Option<Location>,
+    pub metering_mode: Option<u32>,
+    /// The EXIF orientation, 1 to 8. Only codecs without an orientation of
+    /// their own apply it.
+    pub orientation: Option<u32>,
     pub parse_error: Option<String>,
     pub software: Option<String>,
+    pub white_balance: Option<u32>,
+}
+
+/// Where a photo was taken.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Location {
+    /// Negative below the reference height, which is usually sea level.
+    pub altitude_meters: Option<f64>,
+    pub direction: Option<Direction>,
+    /// Degrees, negative in the south.
+    pub latitude: f64,
+    /// Degrees, negative in the west.
+    pub longitude: f64,
+}
+
+impl Location {
+    /// `None` if a coordinate is out of range or not a number.
+    pub(crate) fn new(
+        latitude: f64,
+        longitude: f64,
+        altitude_meters: Option<f64>,
+        direction: Option<Direction>,
+    ) -> Option<Self> {
+        let valid = (-90.0..=90.0).contains(&latitude) && (-180.0..=180.0).contains(&longitude);
+        valid.then_some(Self {
+            altitude_meters,
+            direction,
+            latitude,
+            longitude,
+        })
+    }
+}
+
+/// Where the camera pointed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Direction {
+    /// Clockwise from north, 0 to 360.
+    pub degrees: f64,
+    /// Relative to magnetic north instead of true north.
+    pub magnetic: bool,
 }
 
 /// XMP fields used by the application.
 ///
-/// The presence of this value records that the JPEG XL container had an XML
-/// box even when it contained no supported properties or could not be parsed.
-#[derive(Clone, Debug, PartialEq)]
+/// The presence of this value records that the file had an XMP packet even
+/// when it contained no supported properties or could not be parsed.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct XmpMetadata {
     pub parse_error: Option<String>,
     pub rating: Option<f64>,
@@ -89,27 +140,104 @@ fn parse_exif_fields(
         Err(error) => return Err(error.to_string()),
     };
 
-    metadata.camera_make = ascii(&exif, Tag::Make);
-    metadata.camera_model = ascii(&exif, Tag::Model);
-    metadata.software = ascii(&exif, Tag::Software);
-    metadata.artist = ascii(&exif, Tag::Artist);
-    metadata.copyright = ascii(&exif, Tag::Copyright);
-    metadata.captured_at = ascii(&exif, Tag::DateTimeOriginal)
-        .or_else(|| ascii(&exif, Tag::DateTimeDigitized))
-        .or_else(|| ascii(&exif, Tag::DateTime));
-    metadata.exposure_time_seconds = unsigned_rational(&exif, Tag::ExposureTime);
-    metadata.aperture_f_number = unsigned_rational(&exif, Tag::FNumber);
-    metadata.iso_speed =
-        unsigned(&exif, Tag::PhotographicSensitivity).or_else(|| unsigned(&exif, Tag::ISOSpeed));
-    metadata.exposure_bias_ev = signed_rational(&exif, Tag::ExposureBiasValue);
-    metadata.focal_length_mm = unsigned_rational(&exif, Tag::FocalLength);
-    metadata.lens_make = ascii(&exif, Tag::LensMake);
-    metadata.lens_model = ascii(&exif, Tag::LensModel);
+    read_exif_fields(metadata, |tag| {
+        let field = exif.get_field(tag, In::PRIMARY)?;
+        Some(field.value.clone())
+    });
     Ok(())
 }
 
-fn ascii(exif: &Exif, tag: Tag) -> Option<String> {
-    let Value::Ascii(values) = &exif.get_field(tag, In::PRIMARY)?.value else {
+/// Fills `metadata` from the values that `field` finds. A TIFF file is itself
+/// the container of its EXIF tags, so its codec looks them up one by one.
+pub(crate) fn read_exif_fields(
+    metadata: &mut ExifMetadata,
+    mut field: impl FnMut(Tag) -> Option<Value>,
+) {
+    metadata.camera_make = ascii(field(Tag::Make));
+    metadata.camera_model = ascii(field(Tag::Model));
+    metadata.software = ascii(field(Tag::Software));
+    metadata.artist = ascii(field(Tag::Artist));
+    metadata.copyright = ascii(field(Tag::Copyright));
+    // `DateTimeDigitized` and `DateTime` can be the date of a scan or an edit.
+    // A zero year means the date is unknown.
+    metadata.captured_at =
+        ascii(field(Tag::DateTimeOriginal)).filter(|date| !date.starts_with("0000"));
+    metadata.captured_at_offset = ascii(field(Tag::OffsetTimeOriginal));
+    metadata.exposure_time_seconds = unsigned_rational(field(Tag::ExposureTime));
+    metadata.aperture_f_number = unsigned_rational(field(Tag::FNumber));
+    // `PhotographicSensitivity` has 16 bits, and 65535 means "this or higher".
+    // The other tags can hold the actual value.
+    metadata.iso_speed = [
+        Tag::PhotographicSensitivity,
+        Tag::RecommendedExposureIndex,
+        Tag::StandardOutputSensitivity,
+        Tag::ISOSpeed,
+    ]
+    .into_iter()
+    .find_map(|tag| unsigned(field(tag)).filter(|iso| ![0, 65_535].contains(iso)));
+    metadata.exposure_bias_ev = signed_rational(field(Tag::ExposureBiasValue));
+    metadata.exposure_program = unsigned(field(Tag::ExposureProgram));
+    metadata.metering_mode = unsigned(field(Tag::MeteringMode));
+    metadata.white_balance = unsigned(field(Tag::WhiteBalance));
+    metadata.flash = unsigned(field(Tag::Flash));
+    metadata.focal_length_mm = unsigned_rational(field(Tag::FocalLength));
+    metadata.focal_length_35mm_equivalent = unsigned(field(Tag::FocalLengthIn35mmFilm));
+    metadata.lens_make = ascii(field(Tag::LensMake));
+    metadata.lens_model = ascii(field(Tag::LensModel));
+    metadata.orientation =
+        unsigned(field(Tag::Orientation)).filter(|orientation| (1..=8).contains(orientation));
+    metadata.location = read_location(field);
+}
+
+fn read_location(mut field: impl FnMut(Tag) -> Option<Value>) -> Option<Location> {
+    let latitude = coordinate(
+        field(Tag::GPSLatitude),
+        field(Tag::GPSLatitudeRef),
+        ["N", "S"],
+    )?;
+    let longitude = coordinate(
+        field(Tag::GPSLongitude),
+        field(Tag::GPSLongitudeRef),
+        ["E", "W"],
+    )?;
+    // 1 and 3 mean a negative height. EXIF 3.0 added 3.
+    let below = matches!(unsigned(field(Tag::GPSAltitudeRef)), Some(1 | 3));
+    let altitude = unsigned_rational(field(Tag::GPSAltitude))
+        .map(|altitude| if below { -altitude } else { altitude });
+    let magnetic = ascii(field(Tag::GPSImgDirectionRef)).as_deref() == Some("M");
+    let direction = unsigned_rational(field(Tag::GPSImgDirection))
+        .filter(|degrees| (0.0..=360.0).contains(degrees))
+        .map(|degrees| Direction { degrees, magnetic });
+    Location::new(latitude, longitude, altitude, direction)
+}
+
+/// Converts degrees, minutes and seconds to decimal degrees, which are negative
+/// in the south and west.
+fn coordinate(
+    value: Option<Value>,
+    reference: Option<Value>,
+    [positive, negative]: [&str; 2],
+) -> Option<f64> {
+    let Value::Rational(values) = value? else {
+        return None;
+    };
+    let [degrees, minutes, seconds] = values.as_slice() else {
+        return None;
+    };
+    // `Location::new` rejects the result of a zero denominator.
+    let degrees = degrees.to_f64() + minutes.to_f64() / 60.0 + seconds.to_f64() / 3600.0;
+    let reference = ascii(reference)?;
+    if reference == positive {
+        Some(degrees)
+    } else if reference == negative {
+        Some(-degrees)
+    } else {
+        None
+    }
+}
+
+fn ascii(value: Option<Value>) -> Option<String> {
+    let Value::Ascii(values) = value? else {
         return None;
     };
     let mut text = String::new();
@@ -117,14 +245,15 @@ fn ascii(exif: &Exif, tag: Tag) -> Option<String> {
         if !text.is_empty() {
             text.push(' ');
         }
-        text.push_str(&String::from_utf8_lossy(value));
+        text.push_str(&String::from_utf8_lossy(&value));
     }
     normalize_text(&text)
 }
 
 /// Text from a file, made safe to display: control characters become
 /// spaces, whitespace runs collapse, byte order marks are dropped and the
-/// result is capped at 256 characters. `None` if nothing is left.
+/// result is capped at 256 characters. `None` if it has no letter or digit,
+/// like the "----" of an unknown lens or a blank date.
 pub(crate) fn normalize_text(text: &str) -> Option<String> {
     let text = text
         .chars()
@@ -144,23 +273,25 @@ pub(crate) fn normalize_text(text: &str) -> Option<String> {
         .chars()
         .take(MAX_TEXT_CHARACTERS)
         .collect::<String>();
-    (!normalized.is_empty()).then_some(normalized)
+    normalized
+        .contains(char::is_alphanumeric)
+        .then_some(normalized)
 }
 
-fn unsigned(exif: &Exif, tag: Tag) -> Option<u32> {
-    exif.get_field(tag, In::PRIMARY)?.value.get_uint(0)
+fn unsigned(value: Option<Value>) -> Option<u32> {
+    value?.get_uint(0)
 }
 
-fn unsigned_rational(exif: &Exif, tag: Tag) -> Option<f64> {
-    let Value::Rational(values) = &exif.get_field(tag, In::PRIMARY)?.value else {
+fn unsigned_rational(value: Option<Value>) -> Option<f64> {
+    let Value::Rational(values) = value? else {
         return None;
     };
     let value = values.first()?;
     (value.denom != 0).then(|| value.to_f64())
 }
 
-fn signed_rational(exif: &Exif, tag: Tag) -> Option<f64> {
-    let Value::SRational(values) = &exif.get_field(tag, In::PRIMARY)?.value else {
+fn signed_rational(value: Option<Value>) -> Option<f64> {
+    let Value::SRational(values) = value? else {
         return None;
     };
     let value = values.first()?;
@@ -184,7 +315,7 @@ fn format_partial_errors(errors: &[ExifError]) -> String {
     }
 }
 
-/// Parses supported fields from a JPEG XL XML metadata box.
+/// Parses supported fields from an XMP packet.
 ///
 /// XMP is treated as untrusted input: DTDs are rejected, and the payload is
 /// read as a stream instead of being built into a tree, so time and memory
@@ -196,17 +327,18 @@ fn format_partial_errors(errors: &[ExifError]) -> String {
 pub fn parse_xmp(raw_payload: &[u8]) -> XmpMetadata {
     match parse_xmp_rating(raw_payload) {
         Ok(rating) => XmpMetadata {
-            parse_error: None,
             rating,
+            ..XmpMetadata::default()
         },
         Err(error) => XmpMetadata {
             parse_error: Some(error),
-            rating: None,
+            ..XmpMetadata::default()
         },
     }
 }
 
-fn parse_xmp_rating(raw_payload: &[u8]) -> Result<Option<f64>, String> {
+/// A streaming reader for an XMP packet within the size limit.
+fn xmp_reader(raw_payload: &[u8]) -> Result<NsReader<&[u8]>, String> {
     if raw_payload.len() > MAX_METADATA_BYTES {
         return Err(format!(
             "XMP payload is {} bytes. The limit is {MAX_METADATA_BYTES} bytes",
@@ -220,6 +352,11 @@ fn parse_xmp_rating(raw_payload: &[u8]) -> Result<Option<f64>, String> {
     let mut reader = NsReader::from_str(xml);
     // `<a/>` is read like `<a></a>`, so both forms take the same path.
     reader.config_mut().expand_empty_elements = true;
+    Ok(reader)
+}
+
+fn parse_xmp_rating(raw_payload: &[u8]) -> Result<Option<f64>, String> {
+    let mut reader = xmp_reader(raw_payload)?;
     let mut open_elements = 0_u32;
     loop {
         match reader.read_event().map_err(invalid_xml)? {
@@ -254,21 +391,96 @@ fn invalid_xml(error: impl std::fmt::Display) -> String {
     format!("invalid XMP XML: {error}")
 }
 
-/// Whether a resolved name is `Rating` in the XMP namespace. The reader keeps
-/// namespace names as written, so references in them are resolved here.
+/// Whether a resolved name is `Rating` in the XMP namespace.
 fn is_xmp_rating((namespace, name): (ResolveResult, LocalName)) -> bool {
+    name.as_ref() == "Rating" && in_namespace(&namespace, XMP_BASIC_NAMESPACE)
+}
+
+/// Whether a resolved namespace is `expected`. The reader keeps namespace
+/// names as written, so references in them are resolved here.
+fn in_namespace(namespace: &ResolveResult, expected: &str) -> bool {
     // Without leading zeros, a character takes at most six bytes as a
     // reference, like `&#x2F;`. Longer names are not resolved: doing that for
-    // every name called `Rating` would let one huge namespace name slow the
+    // every name in question would let one huge namespace name slow the
     // whole payload.
-    const MAX_ESCAPED_NAMESPACE_BYTES: usize = XMP_BASIC_NAMESPACE.len() * 6;
-    name.as_ref() == "Rating"
-        && matches!(
-            namespace,
-            ResolveResult::Bound(Namespace(namespace))
-                if namespace.len() <= MAX_ESCAPED_NAMESPACE_BYTES
-                    && unescape(namespace).is_ok_and(|namespace| namespace == XMP_BASIC_NAMESPACE)
-        )
+    matches!(
+        namespace,
+        ResolveResult::Bound(Namespace(namespace))
+            if namespace.len() <= expected.len() * 6
+                && unescape(namespace).is_ok_and(|namespace| namespace == expected)
+    )
+}
+
+/// The properties in `namespace` of an XMP packet, by local name, in the
+/// order they appear. An attribute gives one value. An element gives the text
+/// of each of its innermost elements, such as the items of an `rdf:Seq`, or
+/// its own text. Values are trimmed. A character or entity reference within
+/// a value is not supported and counts as invalid XML.
+pub(crate) fn xmp_properties(
+    raw_payload: &[u8],
+    namespace: &str,
+) -> Result<Vec<(String, Vec<String>)>, String> {
+    let mut reader = xmp_reader(raw_payload)?;
+    let mut properties = Vec::new();
+    // The property element being read, with its values and the text of the
+    // innermost element so far, and the depth of open elements below it.
+    let mut current: Option<(String, Vec<String>, String)> = None;
+    let mut depth = 0_u32;
+    let mut open_elements = 0_u32;
+    loop {
+        let event = reader.read_event().map_err(invalid_xml)?;
+        if let Some((name, values, text)) = &mut current {
+            match event {
+                Event::Start(_) => depth += 1,
+                Event::Text(content) => text.push_str(&content.xml10_content()),
+                Event::GeneralRef(_) => return Err(invalid_xml("a reference in a value")),
+                Event::End(_) => {
+                    if !text.trim().is_empty() {
+                        values.push(text.trim().to_owned());
+                    }
+                    text.clear();
+                    if depth == 0 {
+                        properties.push((std::mem::take(name), std::mem::take(values)));
+                        current = None;
+                        open_elements = open_elements.saturating_sub(1);
+                    } else {
+                        depth -= 1;
+                    }
+                }
+                Event::Eof => return Err(invalid_xml("an element is not closed")),
+                _ => {}
+            }
+            continue;
+        }
+        match event {
+            Event::DocType(_) => return Err(invalid_xml("a DTD is not allowed")),
+            Event::Start(element) => {
+                for attribute in element.attributes() {
+                    let attribute = attribute.map_err(invalid_xml)?;
+                    let (attribute_namespace, name) =
+                        reader.resolver().resolve_attribute(attribute.key);
+                    if in_namespace(&attribute_namespace, namespace) {
+                        let value = unescape(&attribute.value).map_err(invalid_xml)?;
+                        let name = name.as_ref().to_owned();
+                        properties.push((name, vec![value.trim().to_owned()]));
+                    }
+                }
+                let (element_namespace, name) = reader.resolver().resolve_element(element.name());
+                if in_namespace(&element_namespace, namespace) {
+                    let name = name.as_ref().to_owned();
+                    current = Some((name, Vec::new(), String::new()));
+                    depth = 0;
+                }
+                open_elements += 1;
+            }
+            Event::End(_) => open_elements = open_elements.saturating_sub(1),
+            Event::Eof if open_elements > 0 => {
+                return Err(invalid_xml("an element is not closed"));
+            }
+            Event::Eof => return Ok(properties),
+            _ => {}
+        }
+    }
 }
 
 fn parse_rating_value(value: &str) -> Result<f64, String> {
@@ -357,6 +569,90 @@ mod tests {
         let exif = parse_exif(&payload, 0);
         assert_eq!(exif.camera_make.as_deref(), Some("AC"));
         assert_eq!(exif.parse_error, None);
+    }
+
+    #[test]
+    fn location_needs_two_valid_coordinates() {
+        let valid = location_fields();
+        let location = parse_fields(&valid).location.unwrap();
+        assert!((location.latitude - 46.519_65).abs() < 1e-9);
+        assert!((location.longitude + 6.632_27).abs() < 1e-9);
+        assert_eq!(location.altitude_meters, Some(495.0));
+        assert_eq!(
+            location.direction,
+            Some(Direction {
+                degrees: 135.0,
+                magnetic: false,
+            })
+        );
+
+        for (tag, invalid) in [
+            (Tag::GPSLatitude, None),
+            (Tag::GPSLatitude, Some(rationals(&[(0, 0), (0, 0), (0, 0)]))),
+            (Tag::GPSLatitude, Some(rationals(&[(46, 1), (31, 1)]))),
+            (
+                Tag::GPSLatitude,
+                Some(rationals(&[(91, 1), (0, 1), (0, 1)])),
+            ),
+            (
+                Tag::GPSLongitude,
+                Some(rationals(&[(181, 1), (0, 1), (0, 1)])),
+            ),
+            (Tag::GPSLatitudeRef, None),
+            (Tag::GPSLongitudeRef, Some(text("N"))),
+        ] {
+            let mut fields = valid.clone();
+            fields.retain(|(other, _)| *other != tag);
+            fields.extend(invalid.clone().map(|value| (tag, value)));
+            assert_eq!(parse_fields(&fields).location, None, "{tag} {invalid:?}");
+        }
+    }
+
+    #[test]
+    fn location_applies_the_altitude_and_direction_references() {
+        let mut fields = location_fields();
+        fields.push((Tag::GPSAltitudeRef, Value::Byte(vec![1])));
+        fields.push((Tag::GPSImgDirectionRef, text("M")));
+        let location = parse_fields(&fields).location.unwrap();
+        assert_eq!(location.altitude_meters, Some(-495.0));
+        assert!(location.direction.unwrap().magnetic);
+
+        // An invalid altitude or direction does not affect the coordinates.
+        fields.retain(|(tag, _)| ![Tag::GPSAltitude, Tag::GPSImgDirection].contains(tag));
+        fields.push((Tag::GPSAltitude, rationals(&[(0, 0)])));
+        fields.push((Tag::GPSImgDirection, rationals(&[(361, 1)])));
+        let location = parse_fields(&fields).location.unwrap();
+        assert_eq!(location.altitude_meters, None);
+        assert_eq!(location.direction, None);
+    }
+
+    #[test]
+    fn only_the_original_date_counts_as_the_capture_date() {
+        let date = || text("2026:07:13 12:34:56");
+        let edited = parse_fields(&[(Tag::DateTime, date()), (Tag::DateTimeDigitized, date())]);
+        assert_eq!(edited.captured_at, None);
+        for unset in ["    :  :     :  :  ", "0000:00:00 00:00:00"] {
+            let unset = parse_fields(&[(Tag::DateTimeOriginal, text(unset))]);
+            assert_eq!(unset.captured_at, None);
+        }
+    }
+
+    #[test]
+    fn iso_falls_back_if_the_usual_tag_is_zero_or_saturated() {
+        let usual = |iso| (Tag::PhotographicSensitivity, Value::Short(vec![iso]));
+        let other = (Tag::RecommendedExposureIndex, Value::Long(vec![102_400]));
+        let iso_speed = |fields: &[(Tag, Value)]| parse_fields(fields).iso_speed;
+        assert_eq!(iso_speed(&[usual(200), other.clone()]), Some(200));
+        assert_eq!(iso_speed(&[usual(65_535), other.clone()]), Some(102_400));
+        assert_eq!(iso_speed(&[usual(0), other]), Some(102_400));
+        assert_eq!(iso_speed(&[usual(65_535)]), None);
+    }
+
+    #[test]
+    fn text_without_a_letter_or_digit_is_missing() {
+        let metadata = parse_fields(&[(Tag::LensModel, text("----")), (Tag::Artist, text("李"))]);
+        assert_eq!(metadata.lens_model, None);
+        assert_eq!(metadata.artist.as_deref(), Some("李"));
     }
 
     #[test]
@@ -472,6 +768,35 @@ mod tests {
     }
 
     #[test]
+    fn xmp_properties_read_attributes_elements_and_sequences_of_one_namespace() {
+        let xmp = br#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+            <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description xmlns:g="urn:example:" xmlns:o="urn:other:" g:Scalar=" 1.5 " o:Scalar="2">
+            <g:Element>text</g:Element>
+            <g:List><rdf:Seq><rdf:li>1</rdf:li><rdf:li> 2 </rdf:li><rdf:li>3</rdf:li></rdf:Seq></g:List>
+            <o:List><rdf:Seq><rdf:li>4</rdf:li></rdf:Seq></o:List>
+            </rdf:Description></rdf:RDF></x:xmpmeta>"#;
+        let owned = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
+        assert_eq!(
+            xmp_properties(xmp, "urn:example:").unwrap(),
+            vec![
+                ("Scalar".to_owned(), owned(&["1.5"])),
+                ("Element".to_owned(), owned(&["text"])),
+                ("List".to_owned(), owned(&["1", "2", "3"])),
+            ]
+        );
+
+        // Unclosed elements, DTDs and references within a value are invalid.
+        for invalid in [
+            &br#"<a xmlns:g="urn:example:"><g:Element>1"#[..],
+            b"<!DOCTYPE a><a/>",
+            br#"<a xmlns:g="urn:example:"><g:Element>&amp;</g:Element></a>"#,
+        ] {
+            assert!(xmp_properties(invalid, "urn:example:").is_err());
+        }
+    }
+
+    #[test]
     fn adversarial_xmp_is_bounded() {
         use std::fmt::Write as _;
 
@@ -500,6 +825,40 @@ mod tests {
                 .parse_error
                 .is_some_and(|error| error.contains("nests elements deeper"))
         );
+    }
+
+    fn parse_fields(fields: &[(Tag, Value)]) -> ExifMetadata {
+        let mut metadata = ExifMetadata::default();
+        read_exif_fields(&mut metadata, |tag| {
+            let (_, value) = fields.iter().find(|(other, _)| *other == tag)?;
+            Some(value.clone())
+        });
+        metadata
+    }
+
+    fn location_fields() -> Vec<(Tag, Value)> {
+        vec![
+            (
+                Tag::GPSLatitude,
+                rationals(&[(46, 1), (31, 1), (1_074, 100)]),
+            ),
+            (Tag::GPSLatitudeRef, text("N")),
+            (
+                Tag::GPSLongitude,
+                rationals(&[(6, 1), (37, 1), (56_172, 1_000)]),
+            ),
+            (Tag::GPSLongitudeRef, text("W")),
+            (Tag::GPSAltitude, rationals(&[(495, 1)])),
+            (Tag::GPSImgDirection, rationals(&[(135, 1)])),
+        ]
+    }
+
+    fn text(value: &str) -> Value {
+        Value::Ascii(vec![value.as_bytes().to_vec()])
+    }
+
+    fn rationals(values: &[(u32, u32)]) -> Value {
+        Value::Rational(values.iter().map(|&value| value.into()).collect())
     }
 
     fn test_payload() -> Vec<u8> {

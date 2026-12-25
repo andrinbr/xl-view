@@ -30,7 +30,7 @@ impl ViewportTarget {
         height: 1,
     };
 
-    fn gpu_budget_bytes(self) -> u64 {
+    pub(super) fn gpu_budget_bytes(self) -> u64 {
         rgba16f_texture_budget_bytes(self.width, self.height, 1, 1)
     }
 }
@@ -273,7 +273,6 @@ pub(super) struct ViewportResampler {
     // the fallback or the active resampled viewport.
     texture: wgpu::Texture,
     lifecycle: ResamplerLifecycle,
-    memory_limit_bytes: u64,
     requests: u64,
     discarded_results: u64,
     completions: u64,
@@ -282,11 +281,10 @@ pub(super) struct ViewportResampler {
 }
 
 impl ViewportResampler {
-    pub(super) fn fallback(device: &wgpu::Device, memory_limit_bytes: u64) -> Self {
+    pub(super) fn fallback(device: &wgpu::Device) -> Self {
         Self {
             texture: create_resampled_texture(device, ViewportTarget::FALLBACK),
             lifecycle: ResamplerLifecycle::Unavailable,
-            memory_limit_bytes,
             requests: 0,
             discarded_results: 0,
             completions: 0,
@@ -295,12 +293,8 @@ impl ViewportResampler {
         }
     }
 
-    pub(super) fn active(
-        context: &WorkerContext,
-        source: Arc<DecodedTileStore>,
-        memory_limit_bytes: u64,
-    ) -> Self {
-        let mut resampler = Self::fallback(&context.device, memory_limit_bytes);
+    pub(super) fn active(context: &WorkerContext, source: Arc<DecodedTileStore>) -> Self {
+        let mut resampler = Self::fallback(&context.device);
         match ResamplingWorker::spawn(source, context.clone()) {
             Ok(worker) => {
                 resampler.lifecycle = ResamplerLifecycle::Available(AvailableResampler {
@@ -339,30 +333,18 @@ impl ViewportResampler {
         }
     }
 
-    pub(super) fn set_memory_limit_bytes(&mut self, memory_limit_bytes: u64) {
-        self.memory_limit_bytes = memory_limit_bytes;
-    }
-
-    /// Returns true when presentation must rebuild the texture binding.
+    /// Requests the view at the size of `target`, or stops resampling without
+    /// one. Returns true when presentation must rebuild the texture binding.
     pub(super) fn request_view(
         &mut self,
         device: &wgpu::Device,
-        viewport_dimensions: (u32, u32),
-        view_transform: Option<super::view::ViewTransform>,
-        maximum_texture_dimension: u32,
+        target: Option<ViewportTarget>,
+        view_transform: super::view::ViewTransform,
     ) -> bool {
-        let desired = view_transform
-            .and_then(|view| {
-                resampling_target(
-                    viewport_dimensions,
-                    view.scale(),
-                    self.memory_limit_bytes,
-                    maximum_texture_dimension,
-                )
-                .and_then(|target| {
-                    let center = view.center();
-                    ViewportRequest::new(target, center.x, center.y, view.scale())
-                })
+        let desired = target
+            .and_then(|target| {
+                let center = view_transform.center();
+                ViewportRequest::new(target, center.x, center.y, view_transform.scale())
             })
             .filter(|_| self.lifecycle.worker_available());
         if desired == self.lifecycle.desired() {
@@ -464,10 +446,11 @@ impl ViewportResampler {
     }
 }
 
+/// The texture that a resampled view needs. `None` if the view needs none, as
+/// at 1:1, or if the GPU does not support the size.
 pub(super) fn resampling_target(
     (viewport_width, viewport_height): (u32, u32),
     scale: f64,
-    memory_limit_bytes: u64,
     maximum_texture_dimension: u32,
 ) -> Option<ViewportTarget> {
     if viewport_width == 0
@@ -480,28 +463,10 @@ pub(super) fn resampling_target(
     {
         return None;
     }
-    let target = ViewportTarget {
+    Some(ViewportTarget {
         width: viewport_width,
         height: viewport_height,
-    };
-    if target.gpu_budget_bytes() > memory_limit_bytes {
-        return None;
-    }
-    Some(target)
-}
-
-pub(super) fn required_resampling_gpu_bytes(
-    viewport_dimensions: (u32, u32),
-    scale: f64,
-    maximum_texture_dimension: u32,
-) -> Option<u64> {
-    resampling_target(
-        viewport_dimensions,
-        scale,
-        u64::MAX,
-        maximum_texture_dimension,
-    )
-    .map(ViewportTarget::gpu_budget_bytes)
+    })
 }
 
 fn run_resampling_worker(
@@ -846,16 +811,20 @@ mod tests {
             "resampling lifecycle test requires a native GPU adapter",
         );
         let (result_sender, results) = mpsc::channel();
-        let mut resampler = ViewportResampler::fallback(&device, 64 * 1024 * 1024);
+        let mut resampler = ViewportResampler::fallback(&device);
         resampler.lifecycle = available_test_lifecycle(results);
         let view = super::super::view::ViewTransform::fit(
             winit::dpi::PhysicalSize::new(100, 100),
             winit::dpi::PhysicalSize::new(50, 50),
         );
+        let target = Some(ViewportTarget {
+            width: 50,
+            height: 50,
+        });
 
-        assert!(!resampler.request_view(&device, (50, 50), Some(view), 16_384));
+        assert!(!resampler.request_view(&device, target, view));
         assert_eq!(resampler.requests, 1);
-        assert!(!resampler.request_view(&device, (50, 50), Some(view), 16_384));
+        assert!(!resampler.request_view(&device, target, view));
         assert_eq!(resampler.requests, 1);
         let (current_generation, request) = resampler
             .lifecycle
@@ -894,14 +863,12 @@ mod tests {
         assert_eq!(resampler.completions, 1);
         assert_eq!(resampler.last_source_bytes, 8);
 
-        resampler.set_memory_limit_bytes(0);
-        assert!(resampler.request_view(&device, (50, 50), Some(view), 16_384));
+        assert!(resampler.request_view(&device, None, view));
         assert!(!resampler.is_active());
         assert!(resampler.lifecycle.desired().is_none());
         assert_eq!(resampler.gpu_bytes(), 0);
 
-        resampler.set_memory_limit_bytes(64 * 1024 * 1024);
-        assert!(!resampler.request_view(&device, (50, 50), Some(view), 16_384));
+        assert!(!resampler.request_view(&device, target, view));
         let (current_generation, request) = resampler
             .lifecycle
             .current_request()
@@ -946,7 +913,7 @@ mod tests {
             "resampling lifecycle test requires a native GPU adapter",
         );
         let (result_sender, results) = mpsc::channel();
-        let mut resampler = ViewportResampler::fallback(&device, 64 * 1024 * 1024);
+        let mut resampler = ViewportResampler::fallback(&device);
         resampler.lifecycle = available_test_lifecycle(results);
         let request = centered_view((100, 100), (50, 50), 0.5);
         assert!(!resampler.lifecycle.replace_request(Some(request)));
@@ -967,29 +934,25 @@ mod tests {
     #[test]
     fn target_uses_the_bounded_viewport_at_every_non_unit_scale() {
         assert_eq!(
-            resampling_target((1_000, 1_000), 0.25, 64 * 1024 * 1024, 16_384),
+            resampling_target((1_000, 1_000), 0.25, 16_384),
             Some(ViewportTarget {
                 width: 1_000,
                 height: 1_000,
             })
         );
         assert_eq!(
-            resampling_target((1_000, 1_000), 2.0, 64 * 1024 * 1024, 16_384),
+            resampling_target((1_000, 1_000), 2.0, 16_384),
             Some(ViewportTarget {
                 width: 1_000,
                 height: 1_000,
             })
         );
-        assert_eq!(
-            resampling_target((1_000, 1_000), 1.0, 64 * 1024 * 1024, 16_384),
-            None
-        );
+        assert_eq!(resampling_target((1_000, 1_000), 1.0, 16_384), None);
     }
 
     #[test]
-    fn target_rejects_zero_oversized_and_over_budget_viewports() {
-        assert_eq!(resampling_target((0, 10), 0.5, 1024, 16_384), None);
-        assert_eq!(resampling_target((100, 10), 0.5, 1024, 16_384), None);
-        assert_eq!(resampling_target((20_000, 10), 0.5, u64::MAX, 16_384), None);
+    fn target_rejects_zero_and_oversized_viewports() {
+        assert_eq!(resampling_target((0, 10), 0.5, 16_384), None);
+        assert_eq!(resampling_target((20_000, 10), 0.5, 16_384), None);
     }
 }

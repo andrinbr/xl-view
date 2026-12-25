@@ -94,7 +94,7 @@ pub(super) fn image_report(diagnostics: ImageDiagnostics) -> String {
     writeln!(report, "  exposure: {exposure_stops:+.2} stops").unwrap();
     writeln!(
         report,
-        "  decoded CPU storage: {cpu_storage_mib:.2} MiB (full-resolution RGBA16F + coarse RGBA32F preview)"
+        "  decoded CPU storage: {cpu_storage_mib:.2} MiB (full-resolution 16-bit float + coarse RGBA32F preview)"
     )
     .unwrap();
     writeln!(
@@ -334,7 +334,7 @@ mod tests {
                 "  background: black\n",
                 "  exposure: +1.25 stops\n",
                 "  decoded CPU storage: 2.00 MiB ",
-                "(full-resolution RGBA16F + coarse RGBA32F preview)\n",
+                "(full-resolution 16-bit float + coarse RGBA32F preview)\n",
                 "  temporary CPU-to-GPU upload buffer: up to 0.50 MiB\n",
                 "  GPU image budget estimate: 1.50 MiB of 4.00 MiB\n",
                 "  GPU allocator memory: unavailable\n",

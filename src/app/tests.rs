@@ -65,7 +65,7 @@ fn dropped_file_waits_for_both_drop_confirmation_and_transfer_data() {
         id: DataTransferId::from_raw(1),
         fetch_serial: AsyncRequestSerial::get(),
         dropped: false,
-        data: PendingDropData::Path(PathBuf::from("image.jxl")),
+        data: Some(PendingDropData::Path(PathBuf::from("image.jxl"))),
     };
     assert!(pending.take_ready_data().is_none());
     pending.dropped = true;
@@ -78,10 +78,10 @@ fn dropped_file_waits_for_both_drop_confirmation_and_transfer_data() {
         id: DataTransferId::from_raw(2),
         fetch_serial: AsyncRequestSerial::get(),
         dropped: true,
-        data: PendingDropData::Awaiting,
+        data: None,
     };
     assert!(pending.take_ready_data().is_none());
-    pending.data = PendingDropData::Unsupported;
+    pending.data = Some(PendingDropData::Unsupported);
     assert!(matches!(
         pending.take_ready_data(),
         Some(PendingDropData::Unsupported)

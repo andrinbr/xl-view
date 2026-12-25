@@ -1,6 +1,6 @@
-//! Runs egui passes only when they can change what is shown, and asks for a
-//! redraw only when they did. Hovering the image or panning it therefore
-//! costs no UI work and no extra frames.
+//! Runs egui passes only after input or a change and for animations, and asks
+//! for a redraw only when a pass painted something new. Moving the pointer
+//! over the image therefore costs a pass but no extra frame.
 
 use std::time::{Duration, Instant};
 

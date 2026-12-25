@@ -157,7 +157,7 @@ pub fn install_panic_hook() {
         let message = panic_payload_message(panic_info.payload());
 
         let report = format!(
-            "xl-view stopped because of an internal error at {location}: {message}. \
+            "xl-view had an internal error at {location}: {message}. \
              Set RUST_LOG=xl_view=debug and report the diagnostic log."
         );
         if tracing::enabled!(tracing::Level::ERROR) {

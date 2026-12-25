@@ -50,6 +50,15 @@ fn visible_tiles_stay_center_first_and_directional_prefetch_stays_bounded() {
 
     let (budgeted, _) = prioritized_tiles(bounds, 6, 1, previous_center, 2);
     assert_eq!(budgeted, [2, 3]);
+
+    let aligned = ImageBounds {
+        left: 0.0,
+        top: 0.0,
+        right: 4.0 * tile_size,
+        bottom: tile_size,
+    };
+    let (visible, _) = prioritized_tiles(aligned, 16, 2, None, 4);
+    assert!(same_tile_set(&visible, &[0, 1, 2, 3]));
 }
 
 #[test]
@@ -85,7 +94,7 @@ fn tiled_cache_uploads_one_tile_and_hits_on_repeated_view() {
         "tile-cache test requires a native GPU adapter",
     );
 
-    let fixture = fixture_path("alpha.jxl");
+    let fixture = fixture_path("jxl/alpha.jxl");
     let image = decode_file(&fixture, DecodeLimits::from_memory_ceiling_mib(4)).unwrap();
     let store = Arc::clone(&image.store);
     let workers = WorkerContext {

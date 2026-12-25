@@ -38,17 +38,6 @@ exceptions = [
 # Do not silently exempt unpublished workspace members.
 ignore = false
 
-[bans]
-multiple-versions = "warn"
-wildcards = "deny"
-highlight = "all"
-workspace-default-features = "allow"
-external-default-features = "allow"
-allow = []
-deny = []
-skip = []
-skip-tree = []
-
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
@@ -67,6 +56,3 @@ allow-git = []
 github = []
 gitlab = []
 bitbucket = []
-
-[advisories]
-ignore = []

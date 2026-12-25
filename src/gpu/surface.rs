@@ -27,7 +27,7 @@ use super::presentation::{
     BlurPanel, BlurPanels, ContentMode, PresentationBindings, PresentationParams,
     PresentationResources,
 };
-use super::resampling::{ViewportResampler, required_resampling_gpu_bytes};
+use super::resampling::{ViewportResampler, ViewportTarget, resampling_target};
 #[cfg(test)]
 use super::tiles::maximum_capacity;
 use super::tiles::{TileCache, tile_texture_extent, working_set_capacity};
@@ -50,6 +50,7 @@ const FALLBACK_UPLOAD_STAGING_BUFFER_BYTES: usize = 256;
 /// PQ's maximum of 10,000 nits is 5.6 stops above SDR white, so -6 stops
 /// brings any highlight down to SDR white.
 pub const MAX_EXPOSURE_STOPS: f32 = 6.0;
+
 #[derive(Debug)]
 pub enum GpuFailure {
     DeviceLost {
@@ -236,7 +237,7 @@ impl ImageResources {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ResamplingReservation {
     NotRequired,
-    Reserved(u64),
+    Reserved(ViewportTarget),
     Insufficient { required: u64, available: u64 },
 }
 
@@ -251,11 +252,15 @@ struct PreparedImageInstall {
 }
 
 impl ResamplingReservation {
-    const fn bytes(self) -> u64 {
+    const fn target(self) -> Option<ViewportTarget> {
         match self {
-            Self::Reserved(bytes) => bytes,
-            Self::NotRequired | Self::Insufficient { .. } => 0,
+            Self::Reserved(target) => Some(target),
+            Self::NotRequired | Self::Insufficient { .. } => None,
         }
+    }
+
+    fn bytes(self) -> u64 {
+        self.target().map_or(0, ViewportTarget::gpu_budget_bytes)
     }
 }
 
@@ -340,7 +345,7 @@ pub(super) fn initialize(
         monitor_name.as_deref(),
     )?;
     let candidate = selection.candidate();
-    let device_descriptor = viewer_device_descriptor();
+    let device_descriptor = viewer_device_descriptor(adapter.limits());
     let (device, queue, mut surface) = pollster::block_on(hdr_metadata::request_device(
         &adapter,
         &device_descriptor,
@@ -365,7 +370,7 @@ pub(super) fn initialize(
     let coarse_texture = create_coarse_texture(&device, &queue, &[0.0; 4], 1, 1)
         .expect("a one-pixel coarse-preview fallback texture must fit");
     let tile_cache = TileCache::fallback(&device);
-    let viewport_resampler = ViewportResampler::fallback(&device, 0);
+    let viewport_resampler = ViewportResampler::fallback(&device);
     let fallback_image_bindings = ImageBindings {
         coarse_texture,
         tile_cache,
@@ -458,8 +463,10 @@ fn current_monitor_name(window: &dyn Window) -> Option<String> {
         .and_then(|monitor| monitor.name().map(Into::into))
 }
 
-fn viewer_device_descriptor() -> wgpu::DeviceDescriptor<'static> {
+fn viewer_device_descriptor(adapter_limits: wgpu::Limits) -> wgpu::DeviceDescriptor<'static> {
     let mut descriptor = wgpu::DeviceDescriptor::default();
+    // The default limit of 8,192 pixels is smaller than some windows.
+    descriptor.required_limits = descriptor.required_limits.using_resolution(adapter_limits);
     descriptor.required_features |= wgpu::Features::CLEAR_TEXTURE;
     descriptor.memory_hints = wgpu::MemoryHints::MemoryUsage;
     descriptor
@@ -650,7 +657,7 @@ impl GpuState {
         // any resampled texture too, so the "binding changed" result is not
         // needed. A format change below rebuilds it once more with the new
         // pipeline, which is cheap.
-        let _ = self.request_resampling();
+        let _ = self.request_resampling(resampling_reservation.target());
         self.rebuild_image_bind_group();
         // The new image needs fresh uniforms even when the output is unchanged.
         if !self.apply_surface_selection(
@@ -674,22 +681,7 @@ impl GpuState {
         Ok(())
     }
 
-    pub fn resize(&mut self, size: PhysicalSize<u32>) -> Result<(), GpuOperationError> {
-        if size.width == 0 || size.height == 0 {
-            return Ok(());
-        }
-
-        self.config.width = size.width;
-        self.config.height = size.height;
-        if let Some(image) = self.image.loaded_mut() {
-            image.view_transform.set_viewport(size);
-        }
-        self.request_view_work();
-        self.reconfigure("window resized")?;
-        Ok(())
-    }
-
-    pub fn scale_factor_changed(
+    pub fn resize(
         &mut self,
         size: PhysicalSize<u32>,
         scale_factor: f64,
@@ -704,7 +696,7 @@ impl GpuState {
             image.view_transform.set_scale_factor(scale_factor);
         }
         self.request_view_work();
-        self.reconfigure("window scale factor changed")?;
+        self.reconfigure("window resized")?;
         Ok(())
     }
 
@@ -792,7 +784,7 @@ impl GpuState {
         let Some(image) = self.image.loaded_mut() else {
             return Ok(());
         };
-        let mut visual_change = image.bindings.tile_cache.process_completions(&self.queue)?;
+        image.bindings.tile_cache.process_completions(&self.queue)?;
         let resampled_view_changed = image
             .bindings
             .viewport_resampler
@@ -801,10 +793,6 @@ impl GpuState {
             self.rebuild_image_bind_group();
             debug_assert!(self.image_gpu_budget_bytes() <= self.gpu_memory_limit_bytes);
             self.update_params();
-            visual_change = true;
-        }
-        if visual_change {
-            self.window.request_redraw();
         }
         Ok(())
     }
@@ -813,15 +801,9 @@ impl GpuState {
         if self.image.loaded().is_none() {
             return;
         }
-        let resampling_gpu_bytes = self.current_resampling_reservation_bytes();
-        if let Some(image) = self.image.loaded_mut() {
-            image
-                .bindings
-                .viewport_resampler
-                .set_memory_limit_bytes(resampling_gpu_bytes);
-        }
-        let resampling_binding_changed = self.request_resampling();
-        let tile_binding_changed = self.rebudget_tile_cache(resampling_gpu_bytes);
+        let reservation = self.reserve_resampling();
+        let resampling_binding_changed = self.request_resampling(reservation.target());
+        let tile_binding_changed = self.rebudget_tile_cache(reservation.bytes());
         if let Some(image) = self.image.loaded_mut() {
             image
                 .bindings
@@ -833,49 +815,32 @@ impl GpuState {
         }
     }
 
-    fn request_resampling(&mut self) -> bool {
+    fn request_resampling(&mut self, target: Option<ViewportTarget>) -> bool {
         let Some(image) = self.image.loaded_mut() else {
             return false;
         };
-        image.bindings.viewport_resampler.request_view(
-            &self.device,
-            (self.config.width, self.config.height),
-            Some(image.view_transform),
-            self.device.limits().max_texture_dimension_2d,
-        )
+        image
+            .bindings
+            .viewport_resampler
+            .request_view(&self.device, target, image.view_transform)
     }
 
-    fn current_resampling_reservation_bytes(&mut self) -> u64 {
+    /// Reserves GPU memory to resample the current view. Logs a warning if the
+    /// memory budget is too small for it.
+    fn reserve_resampling(&mut self) -> ResamplingReservation {
         let Some(image) = self.image.loaded() else {
-            return 0;
+            return ResamplingReservation::NotRequired;
         };
-        let view_transform = image.view_transform;
-        let available_gpu_bytes = self
-            .gpu_memory_limit_bytes
-            .saturating_sub(image.coarse_gpu_bytes);
-        self.resampling_reservation_bytes_with_warning(
-            (self.config.width, self.config.height),
-            Some(view_transform),
-            self.device.limits().max_texture_dimension_2d,
-            available_gpu_bytes,
-        )
-    }
-
-    fn resampling_reservation_bytes_with_warning(
-        &mut self,
-        viewport_dimensions: (u32, u32),
-        view_transform: Option<ViewTransform>,
-        maximum_texture_dimension: u32,
-        available_gpu_bytes: u64,
-    ) -> u64 {
+        let viewport_dimensions = (self.config.width, self.config.height);
         let reservation = resampling_reservation(
             viewport_dimensions,
-            view_transform,
-            maximum_texture_dimension,
-            available_gpu_bytes,
+            image.view_transform,
+            self.device.limits().max_texture_dimension_2d,
+            self.gpu_memory_limit_bytes
+                .saturating_sub(image.coarse_gpu_bytes),
         );
         self.note_resampling_reservation(viewport_dimensions, reservation);
-        reservation.bytes()
+        reservation
     }
 
     fn note_resampling_reservation(
@@ -1352,31 +1317,32 @@ fn create_image_state(
             bytes_to_mib(coarse_gpu_bytes),
         )));
     }
-    let coarse_texture = create_coarse_texture(
-        device,
-        queue,
-        store.coarse_pixels(),
-        coarse_width,
-        coarse_height,
-    )?;
+    let coarse_texture = {
+        let _submission_guard = lock_unpoisoned(&workers.submission_lock);
+        create_coarse_texture(
+            device,
+            queue,
+            store.coarse_pixels(),
+            coarse_width,
+            coarse_height,
+        )?
+    };
     let resampling_reservation = resampling_reservation(
         viewport_dimensions,
-        Some(view_transform),
+        view_transform,
         device.limits().max_texture_dimension_2d,
         gpu_memory_limit_bytes.saturating_sub(coarse_gpu_bytes),
     );
-    let resampling_gpu_bytes = resampling_reservation.bytes();
     let tile_gpu_bytes = gpu_memory_limit_bytes
         .saturating_sub(coarse_gpu_bytes)
-        .saturating_sub(resampling_gpu_bytes);
+        .saturating_sub(resampling_reservation.bytes());
     let tile_cache = TileCache::active(
         workers,
         Arc::clone(store),
         tile_gpu_bytes,
         viewport_dimensions,
     )?;
-    let viewport_resampler =
-        ViewportResampler::active(workers, Arc::clone(store), resampling_gpu_bytes);
+    let viewport_resampler = ViewportResampler::active(workers, Arc::clone(store));
     #[expect(clippy::cast_possible_truncation)] // Validated source peaks originate as f32.
     let source_peak_nits = image.source_peak.nits() as f32;
     let base_gpu_budget_bytes = coarse_gpu_bytes.saturating_add(tile_cache.gpu_bytes());
@@ -1407,17 +1373,20 @@ fn create_image_state(
 
 fn resampling_reservation(
     viewport_dimensions: (u32, u32),
-    view_transform: Option<ViewTransform>,
+    view_transform: ViewTransform,
     maximum_texture_dimension: u32,
     available_gpu_bytes: u64,
 ) -> ResamplingReservation {
-    let Some(required) = view_transform.and_then(|view| {
-        required_resampling_gpu_bytes(viewport_dimensions, view.scale(), maximum_texture_dimension)
-    }) else {
+    let Some(target) = resampling_target(
+        viewport_dimensions,
+        view_transform.scale(),
+        maximum_texture_dimension,
+    ) else {
         return ResamplingReservation::NotRequired;
     };
+    let required = target.gpu_budget_bytes();
     if required <= available_gpu_bytes {
-        ResamplingReservation::Reserved(required)
+        ResamplingReservation::Reserved(target)
     } else {
         ResamplingReservation::Insufficient {
             required,
@@ -1487,16 +1456,21 @@ fn shader_parameters(
     // describe the pixels the tone mapper sees. At 203 nits the factor is
     // exactly 1.
     let white_scale = white_nits / HDR_REFERENCE_WHITE_NITS;
-    let exposure = rendering_options.exposure_stops.exp2();
+    let content_mode = if image_dimensions.is_some() {
+        ContentMode::DecodedImage
+    } else if diagnostics_pattern {
+        ContentMode::DiagnosticsPattern
+    } else {
+        ContentMode::EmptyState
+    };
+    let exposure = if content_mode == ContentMode::EmptyState {
+        1.0
+    } else {
+        rendering_options.exposure_stops.exp2()
+    };
     let effective_source_peak_nits = white_nits.max(source_peak_nits * white_scale * exposure);
     PresentationParams {
-        content_mode: if image_dimensions.is_some() {
-            ContentMode::DecodedImage
-        } else if diagnostics_pattern {
-            ContentMode::DiagnosticsPattern
-        } else {
-            ContentMode::EmptyState
-        },
+        content_mode,
         background_mode: background_shader_mode(rendering_options.background),
         presentation_white_nits: white_nits,
         effective_source_peak_nits,

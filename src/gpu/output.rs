@@ -81,7 +81,7 @@ impl SurfaceSelection {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
-#[expect(clippy::enum_variant_names)] // Each planned name identifies the unavailable resource.
+#[expect(clippy::enum_variant_names)] // Each variant name identifies the unavailable resource.
 pub(crate) enum SurfaceOutputError {
     #[error(
         "requested PQ output is unavailable because the GPU surface does not advertise BT.2100 PQ with Rgb10a2Unorm. Use '--output auto' or '--output sdr'"

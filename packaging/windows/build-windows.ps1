@@ -50,8 +50,7 @@ try {
     Assert-NonEmptyFile $releaseExecutable
 
     # Confirm the executable does not import the redistributable Visual C++ runtime.
-    $rustHost = rustc --print host-tuple
-    $llvmReadObj = Join-Path (rustc --print sysroot) "lib\rustlib\$rustHost\bin\llvm-readobj.exe"
+    $llvmReadObj = Join-Path (rustc --print sysroot) "lib\rustlib\$targetTriple\bin\llvm-readobj.exe"
     Assert-NonEmptyFile $llvmReadObj
     $imports = & $llvmReadObj --coff-imports $releaseExecutable
     $forbiddenImport = $imports | Select-String -Pattern '(?i)\b(?:vcruntime|msvcp)[a-z0-9_]*\.dll\b' |

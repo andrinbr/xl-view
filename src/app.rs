@@ -48,22 +48,21 @@ use xl_view::units::{BYTES_PER_MIB, mib_to_bytes, milliseconds};
 
 mod decoded_cache;
 mod files;
+mod folder;
 mod info;
 mod input;
 mod session;
 
 use self::decoded_cache::automatic_decoded_cache_bytes;
 use self::files::{
-    FilePickerResult, FolderDirection, FolderPosition, FolderReadError, NeighborPaths,
-    absolute_path, adjacent_image_path, dropped_file_paths, first_image_path, folder_position,
-    neighboring_image_paths, open_failure, select_image_file,
+    FilePickerResult, absolute_path, dropped_file_paths, first_image_path, open_failure,
+    select_image_file,
 };
+use self::folder::{FolderDirection, FolderPosition, FolderReadError, NeighborPaths};
 use self::input::{
     FullscreenState, KeyboardAction, PrimaryClickTracker, image_cursor, keyboard_action,
 };
-use self::session::{
-    DecodeEffect, ImageSession, NavigationEffect, PendingImageInstall, SelectionEffect,
-};
+use self::session::{DecodeEffect, ImageSession, NavigationEffect, PendingImageInstall};
 
 const FULLSCREEN_CURSOR_HIDE_DELAY: Duration = Duration::from_secs(2);
 const HDR_SHOWN_IN_SDR: &str = "HDR image shown in standard range";
@@ -145,12 +144,12 @@ struct PendingDrop {
     id: DataTransferId,
     fetch_serial: AsyncRequestSerial,
     dropped: bool,
-    data: PendingDropData,
+    /// `None` until the paths have arrived.
+    data: Option<PendingDropData>,
 }
 
 #[derive(Debug)]
 enum PendingDropData {
-    Awaiting,
     Path(PathBuf),
     Unsupported,
     /// The dropped paths could not be read, so it is unknown what they are.
@@ -171,10 +170,7 @@ enum CursorVisibility {
 
 impl PendingDrop {
     fn take_ready_data(&mut self) -> Option<PendingDropData> {
-        if !self.dropped || matches!(self.data, PendingDropData::Awaiting) {
-            return None;
-        }
-        Some(std::mem::replace(&mut self.data, PendingDropData::Awaiting))
+        if self.dropped { self.data.take() } else { None }
     }
 }
 
@@ -186,11 +182,10 @@ impl Application {
     }
 
     fn select_path(&mut self, path: PathBuf, direction: Option<FolderDirection>) {
-        match self.session.select_path(path, direction) {
-            SelectionEffect::Install(install) => self.install_image(install),
-            SelectionEffect::Pending | SelectionEffect::StatusChanged => {
-                self.update_window_title();
-            }
+        if let Some(install) = self.session.select_path(path, direction) {
+            self.install_image(install);
+        } else {
+            self.update_window_title();
         }
     }
 
@@ -221,9 +216,7 @@ impl Application {
         self.start_folder_position_lookup();
         self.request_ui_pass();
         self.update_cursor();
-        if let Some(window) = self.window.as_ref() {
-            window.request_redraw();
-        }
+        self.request_redraw();
         self.sync_image_rendition();
     }
 
@@ -248,7 +241,7 @@ impl Application {
         let spawn = std::thread::Builder::new()
             .name("xl-view-neighbor-prefetch-lookup".to_owned())
             .spawn(move || {
-                let result = neighboring_image_paths(&anchor_path);
+                let result = folder::neighbors(&anchor_path);
                 event_sender.send(UserEvent::NeighborPathsComplete {
                     generation,
                     anchor_key,
@@ -287,7 +280,7 @@ impl Application {
         let spawn = std::thread::Builder::new()
             .name("xl-view-folder-position".to_owned())
             .spawn(move || {
-                let result = folder_position(&path);
+                let result = folder::position(&path);
                 event_sender.send(UserEvent::FolderPositionComplete { path, result });
             });
         if let Err(error) = spawn {
@@ -297,19 +290,16 @@ impl Application {
 
     fn handle_folder_position(
         &mut self,
-        path: PathBuf,
-        result: Result<Option<(usize, usize)>, FolderReadError>,
+        path: &Path,
+        result: Result<Option<FolderPosition>, FolderReadError>,
     ) {
-        if self.session.current_path() != Some(path.as_path()) {
+        if self.session.current_path() != Some(path) {
             return;
         }
-        self.folder_position = match result {
-            Ok(position) => position.map(|(index, count)| FolderPosition { path, index, count }),
-            Err(error) => {
-                tracing::debug!(%error, "failed to find the image's folder position");
-                None
-            }
-        };
+        self.folder_position = result.unwrap_or_else(|error| {
+            tracing::debug!(%error, "failed to find the image's folder position");
+            None
+        });
         self.request_ui_pass();
     }
 
@@ -335,7 +325,7 @@ impl Application {
         let spawn = std::thread::Builder::new()
             .name("xl-view-folder-navigation".to_owned())
             .spawn(move || {
-                let result = adjacent_image_path(&lookup_path, lookup_direction);
+                let result = folder::adjacent_image(&lookup_path, lookup_direction);
                 event_sender.send(UserEvent::FolderNavigationComplete {
                     generation,
                     direction: lookup_direction,
@@ -388,7 +378,7 @@ impl Application {
             FilePickerResult::Unsupported(path) => {
                 tracing::warn!(path = %path.display(), "selected file is not a supported image");
                 self.session
-                    .notify(Notice::error(open_failure(&path, "not a JPEG XL file")));
+                    .notify(Notice::error(open_failure(&path, "not a supported image")));
             }
         }
     }
@@ -651,7 +641,7 @@ impl Application {
                     id,
                     fetch_serial,
                     dropped: false,
-                    data: PendingDropData::Awaiting,
+                    data: None,
                 });
             }
             Err(error) => {
@@ -674,14 +664,13 @@ impl Application {
             PendingDropData::Path(path) => self.select_path(path, None),
             PendingDropData::Unsupported => {
                 self.session.notify(Notice::error(
-                    "Failed to open the dropped files: no JPEG XL file",
+                    "Failed to open the dropped files: no supported image",
                 ));
             }
             PendingDropData::Unreadable => {
                 self.session
                     .notify(Notice::error("Failed to read the dropped files"));
             }
-            PendingDropData::Awaiting => unreachable!("a ready drop has received its data"),
         }
     }
 
@@ -706,8 +695,9 @@ impl Application {
                 if let Some(path) = first_image_path(&paths) {
                     self.select_path(path, None);
                 } else {
-                    self.session
-                        .notify(Notice::error("Failed to open the files: no JPEG XL file"));
+                    self.session.notify(Notice::error(
+                        "Failed to open the files: no supported image",
+                    ));
                 }
             }
             UserEvent::FolderNavigationComplete {
@@ -715,26 +705,23 @@ impl Application {
                 direction,
                 source_path,
                 result,
-            } => {
-                let (result, found) = match result {
-                    Ok(Some(found)) => (Ok(Some(found.path.clone())), Some(found)),
-                    Ok(None) => (Ok(None), None),
-                    Err(error) => (Err(error), None),
-                };
-                match self.session.handle_navigation_result(
-                    generation,
+            } => match self.session.handle_navigation_result(
+                generation,
+                direction,
+                &source_path,
+                result,
+            ) {
+                NavigationEffect::Select {
+                    position,
                     direction,
-                    &source_path,
-                    result,
-                ) {
-                    NavigationEffect::Select { path, direction } => {
-                        self.navigation_position = found;
-                        self.select_path(path, Some(direction));
-                    }
-                    NavigationEffect::StatusChanged => self.update_window_title(),
-                    NavigationEffect::None => {}
+                } => {
+                    let path = position.path.clone();
+                    self.navigation_position = Some(position);
+                    self.select_path(path, Some(direction));
                 }
-            }
+                NavigationEffect::StatusChanged => self.update_window_title(),
+                NavigationEffect::None => {}
+            },
             UserEvent::NeighborPathsComplete {
                 generation,
                 anchor_key,
@@ -747,18 +734,15 @@ impl Application {
             }
             UserEvent::DisplayChanged => {
                 self.display_change_pending.store(false, Ordering::Relaxed);
-                let Some(refresh) = self.try_refresh_display_state(
+                self.refresh_display_state(
                     event_loop,
                     "display parameters changed",
                     gpu::SurfaceCapabilities::Unchanged,
                     RuntimeError::DisplayChange,
-                ) else {
-                    return;
-                };
-                self.note_display_refresh(refresh);
+                );
             }
             UserEvent::FolderPositionComplete { path, result } => {
-                self.handle_folder_position(path, result);
+                self.handle_folder_position(&path, result);
             }
             UserEvent::GpuWorkReady => {
                 if let Some(gpu) = self.gpu.as_mut()
@@ -767,11 +751,21 @@ impl Application {
                     self.fail(event_loop, RuntimeError::GpuBackgroundWork(error));
                     return;
                 }
-                if let Some(window) = self.window.as_ref() {
-                    window.request_redraw();
-                }
+                self.request_redraw();
             }
         }
+    }
+
+    fn request_redraw(&self) {
+        if let Some(window) = self.window.as_ref() {
+            window.request_redraw();
+        }
+    }
+
+    fn scale_factor(&self) -> f64 {
+        self.window
+            .as_ref()
+            .map_or(1.0, |window| window.scale_factor())
     }
 
     fn zoom_anchor(&self) -> Option<PhysicalPosition<f64>> {
@@ -784,14 +778,16 @@ impl Application {
     }
 
     fn handle_keyboard_action(&mut self, event_loop: &dyn ActiveEventLoop, action: KeyboardAction) {
-        match action {
-            KeyboardAction::Quit => {
+        let zoom_anchor = self.zoom_anchor();
+        let scale_factor = self.scale_factor();
+        match (action, self.gpu.as_mut()) {
+            (KeyboardAction::Quit, _) => {
                 event_loop.exit();
                 return;
             }
-            KeyboardAction::Open => self.open_file_picker(),
-            KeyboardAction::ToggleMetadata => self.toggle_info(),
-            KeyboardAction::CycleToolbar => {
+            (KeyboardAction::Open, _) => self.open_file_picker(),
+            (KeyboardAction::ToggleMetadata, _) => self.toggle_info(),
+            (KeyboardAction::CycleToolbar, _) => {
                 let (toolbar, message) = match self.toolbar {
                     ToolbarMode::Auto => (ToolbarMode::Pinned, "Toolbar pinned"),
                     ToolbarMode::Pinned => {
@@ -804,73 +800,31 @@ impl Application {
                 // The toast tells what changed.
                 self.session.notify(Notice::info(message));
             }
-            KeyboardAction::ToggleFullscreen => self.toggle_fullscreen(),
-            KeyboardAction::LeaveFullscreen => self.set_fullscreen(FullscreenState::Windowed),
-            KeyboardAction::PreviousImage => self.navigate_folder(FolderDirection::Previous),
-            KeyboardAction::NextImage => self.navigate_folder(FolderDirection::Next),
-            KeyboardAction::Fit => {
-                if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.fit_view();
-                }
-            }
-            KeyboardAction::OneToOne => {
-                let scale_factor = self.window.as_ref().map(|window| window.scale_factor());
-                if let (Some(gpu), Some(scale_factor)) = (self.gpu.as_mut(), scale_factor) {
-                    gpu.one_to_one(scale_factor);
-                }
-            }
-            KeyboardAction::ZoomIn => {
-                let zoom_anchor = self.zoom_anchor();
-                if let (Some(gpu), Some(position)) = (self.gpu.as_mut(), zoom_anchor) {
+            (KeyboardAction::ToggleFullscreen, _) => self.toggle_fullscreen(),
+            (KeyboardAction::LeaveFullscreen, _) => self.set_fullscreen(FullscreenState::Windowed),
+            (KeyboardAction::PreviousImage, _) => self.navigate_folder(FolderDirection::Previous),
+            (KeyboardAction::NextImage, _) => self.navigate_folder(FolderDirection::Next),
+            (KeyboardAction::Fit, Some(gpu)) => gpu.fit_view(),
+            (KeyboardAction::OneToOne, Some(gpu)) => gpu.one_to_one(scale_factor),
+            (KeyboardAction::ZoomIn, Some(gpu)) => {
+                if let Some(position) = zoom_anchor {
                     gpu.zoom_at(position, KEYBOARD_ZOOM_IN_FACTOR);
                 }
             }
-            KeyboardAction::ZoomOut => {
-                let zoom_anchor = self.zoom_anchor();
-                if let (Some(gpu), Some(position)) = (self.gpu.as_mut(), zoom_anchor) {
+            (KeyboardAction::ZoomOut, Some(gpu)) => {
+                if let Some(position) = zoom_anchor {
                     gpu.zoom_at(position, KEYBOARD_ZOOM_OUT_FACTOR);
                 }
             }
-            KeyboardAction::ExposureDown => {
-                if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.adjust_exposure(-EXPOSURE_STEP_STOPS);
-                }
-            }
-            KeyboardAction::ExposureUp => {
-                if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.adjust_exposure(EXPOSURE_STEP_STOPS);
-                }
-            }
-            KeyboardAction::ResetViewAndExposure => {
-                if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.reset_view_and_exposure();
-                }
-            }
-            KeyboardAction::CycleBackground => {
-                if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.cycle_background();
-                }
-            }
-            KeyboardAction::PanLeft => {
-                if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.pan_by(KEYBOARD_PAN_STEP_PIXELS, 0.0);
-                }
-            }
-            KeyboardAction::PanRight => {
-                if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.pan_by(-KEYBOARD_PAN_STEP_PIXELS, 0.0);
-                }
-            }
-            KeyboardAction::PanUp => {
-                if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.pan_by(0.0, KEYBOARD_PAN_STEP_PIXELS);
-                }
-            }
-            KeyboardAction::PanDown => {
-                if let Some(gpu) = self.gpu.as_mut() {
-                    gpu.pan_by(0.0, -KEYBOARD_PAN_STEP_PIXELS);
-                }
-            }
+            (KeyboardAction::ExposureDown, Some(gpu)) => gpu.adjust_exposure(-EXPOSURE_STEP_STOPS),
+            (KeyboardAction::ExposureUp, Some(gpu)) => gpu.adjust_exposure(EXPOSURE_STEP_STOPS),
+            (KeyboardAction::ResetViewAndExposure, Some(gpu)) => gpu.reset_view_and_exposure(),
+            (KeyboardAction::CycleBackground, Some(gpu)) => gpu.cycle_background(),
+            (KeyboardAction::PanLeft, Some(gpu)) => gpu.pan_by(KEYBOARD_PAN_STEP_PIXELS, 0.0),
+            (KeyboardAction::PanRight, Some(gpu)) => gpu.pan_by(-KEYBOARD_PAN_STEP_PIXELS, 0.0),
+            (KeyboardAction::PanUp, Some(gpu)) => gpu.pan_by(0.0, KEYBOARD_PAN_STEP_PIXELS),
+            (KeyboardAction::PanDown, Some(gpu)) => gpu.pan_by(0.0, -KEYBOARD_PAN_STEP_PIXELS),
+            (_, None) => {}
         }
         self.update_window_title();
         // Exposure, background and the sidebar show the result.
@@ -881,78 +835,69 @@ impl Application {
         &mut self,
         event_loop: &dyn ActiveEventLoop,
         size: PhysicalSize<u32>,
+        scale_factor: f64,
     ) {
         if let Some(gpu) = self.gpu.as_mut()
-            && let Err(error) = gpu.resize(size)
+            && let Err(error) = gpu.resize(size, scale_factor)
         {
             self.fail(event_loop, RuntimeError::SurfaceResize(error));
             return;
         }
         self.sync_to_surface();
         self.request_ui_pass();
-        if let Some(window) = self.window.as_ref() {
-            window.request_redraw();
-        }
+        self.request_redraw();
     }
 
     fn handle_scale_factor_changed(&mut self, event_loop: &dyn ActiveEventLoop, scale_factor: f64) {
         if let Some(ui) = self.ui.as_mut() {
             ui.set_scale_factor(scale_factor);
         }
-        if let (Some(gpu), Some(window)) = (self.gpu.as_mut(), self.window.as_ref()) {
-            if let Err(error) = gpu.scale_factor_changed(window.surface_size(), scale_factor) {
-                self.fail(event_loop, RuntimeError::SurfaceScaleFactor(error));
-            } else {
-                window.request_redraw();
-                self.sync_to_surface();
-            }
+        if let Some(window) = self.window.as_ref() {
+            let size = window.surface_size();
+            self.handle_surface_resized(event_loop, size, scale_factor);
         }
     }
 
-    /// Returns `None` after a refresh failure has been recorded as fatal.
-    fn try_refresh_display_state(
+    /// Returns `false` after a refresh failure has been recorded as fatal.
+    fn refresh_display_state(
         &mut self,
         event_loop: &dyn ActiveEventLoop,
         reason: &str,
         capabilities: gpu::SurfaceCapabilities,
         error_context: fn(gpu::GpuOperationError) -> RuntimeError,
-    ) -> Option<gpu::DisplayRefresh> {
+    ) -> bool {
         let Some(gpu) = self.gpu.as_mut() else {
-            return Some(gpu::DisplayRefresh::default());
+            return true;
         };
         let refresh = match gpu.refresh_surface_selection(reason, capabilities) {
             Ok(refresh) => refresh,
             Err(error) => {
                 self.fail(event_loop, error_context(error));
-                return None;
+                return false;
             }
         };
         self.sync_to_surface();
-        if refresh.render_changed
-            && let Some(window) = self.window.as_ref()
-        {
-            window.request_redraw();
+        if refresh.render_changed {
+            self.request_redraw();
         }
-        Some(refresh)
+        self.note_display_refresh(refresh);
+        true
     }
 
     fn handle_window_moved(&mut self, event_loop: &dyn ActiveEventLoop) {
-        let Some(refresh) = self.try_refresh_display_state(
+        if !self.refresh_display_state(
             event_loop,
             "window moved to another output",
             gpu::SurfaceCapabilities::MayHaveChanged,
             RuntimeError::DisplayMove,
-        ) else {
+        ) {
             return;
-        };
-        self.note_display_refresh(refresh);
+        }
         // The startup report waits until Wayland has identified the window's
         // output and is printed by a redraw. When an idle window notices the
         // output here, nothing else may request one.
-        if self.startup_diagnostics == StartupDiagnosticsState::Pending
-            && let Some(window) = self.window.as_ref()
-        {
-            window.request_redraw();
+        if self.startup_diagnostics == StartupDiagnosticsState::Pending {
+            self.request_redraw();
         }
     }
 
@@ -961,15 +906,14 @@ impl Application {
             self.handle_pointer_departure();
             return;
         }
-        let Some(refresh) = self.try_refresh_display_state(
+        if !self.refresh_display_state(
             event_loop,
             "window regained focus",
             gpu::SurfaceCapabilities::MayHaveChanged,
             RuntimeError::DisplayFocus,
-        ) else {
+        ) {
             return;
-        };
-        self.note_display_refresh(refresh);
+        }
         self.note_pointer_activity(Instant::now());
     }
 
@@ -1002,7 +946,7 @@ impl Application {
             && pending.id == id
             && pending.fetch_serial == serial
         {
-            pending.data = match dropped_file_paths(value) {
+            let data = match dropped_file_paths(value) {
                 Ok(paths) => first_image_path(&paths)
                     .map_or(PendingDropData::Unsupported, PendingDropData::Path),
                 Err(error)
@@ -1019,6 +963,7 @@ impl Application {
                     PendingDropData::Unreadable
                 }
             };
+            pending.data = Some(data);
             self.finish_pending_drop_if_ready();
         }
     }
@@ -1133,10 +1078,7 @@ impl Application {
         match state {
             ElementState::Pressed => {
                 // Capture the current scale so drag slop stays stable for this press.
-                let scale_factor = self
-                    .window
-                    .as_ref()
-                    .map_or(1.0, |window| window.scale_factor());
+                let scale_factor = self.scale_factor();
                 self.primary_click
                     .press(Instant::now(), self.cursor_position, scale_factor);
                 self.is_dragging = self.session.has_loaded_image();
@@ -1287,7 +1229,7 @@ enum UserEvent {
     },
     FolderPositionComplete {
         path: PathBuf,
-        result: Result<Option<(usize, usize)>, FolderReadError>,
+        result: Result<Option<FolderPosition>, FolderReadError>,
     },
     DisplayChanged,
     GpuFailure(gpu::GpuFailure),
@@ -1410,10 +1352,8 @@ impl ApplicationHandler for Application {
         {
             ui.show_notice(notice);
         }
-        if self.run_due_ui_passes(now)
-            && let Some(window) = self.window.as_ref()
-        {
-            window.request_redraw();
+        if self.run_due_ui_passes(now) {
+            self.request_redraw();
         }
 
         let prefetch_deadline = self.session.prefetch_deadline();
@@ -1464,18 +1404,14 @@ impl ApplicationHandler for Application {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::SurfaceResized(size) => {
-                self.handle_surface_resized(event_loop, size);
+                self.handle_surface_resized(event_loop, size, self.scale_factor());
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 self.handle_scale_factor_changed(event_loop, scale_factor);
             }
             WindowEvent::Moved(_) => self.handle_window_moved(event_loop),
             WindowEvent::Focused(focused) => self.handle_focus_changed(event_loop, focused),
-            WindowEvent::Occluded(false) => {
-                if let Some(window) = self.window.as_ref() {
-                    window.request_redraw();
-                }
-            }
+            WindowEvent::Occluded(false) => self.request_redraw(),
             WindowEvent::DragEntered { id, .. } => self.begin_file_drop(event_loop, id),
             WindowEvent::DragDropped { id, .. } => self.handle_file_dropped(id),
             WindowEvent::DragLeft { id } => self.handle_file_drag_left(id),
@@ -1483,7 +1419,11 @@ impl ApplicationHandler for Application {
                 self.handle_data_transfer_received(id, serial, value.as_ref());
             }
             WindowEvent::PointerEntered { position, .. } => self.handle_pointer_entered(position),
-            WindowEvent::PointerLeft { .. } => self.handle_pointer_departure(),
+            WindowEvent::PointerLeft { .. } => {
+                // Without a position, the zoom keys zoom at the center.
+                self.cursor_position = None;
+                self.handle_pointer_departure();
+            }
             WindowEvent::PointerMoved { position, .. } => self.handle_pointer_moved(position),
             // A release always reaches the viewer, so that a drag that
             // started on the image ends even over the UI.

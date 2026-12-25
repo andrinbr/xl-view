@@ -1,59 +1,45 @@
 # Test fixtures
 
-The checked-in JPEG XL files are inputs for decoder integration tests. The
-`sources/` directory contains small ASCII PGM/PPM images and binary PFM images.
-The generator converts the ASCII sources with ImageMagick because `cjxl` 0.12
-cannot read their P2/P3 encoding directly. PFM sources are passed to `cjxl`
-without conversion.
+Decoder tests read checked-in images from one folder per codec. Each codec has
+its own generator script, so its fixtures can be regenerated without the other
+codecs' tools.
 
-## Regenerating
+| Folder | Contents | Generator |
+| --- | --- | --- |
+| `sources/` | Small source images shared by every codec. | Checked in by hand. |
+| `jxl/` | JPEG XL fixtures and JPEG XL box payloads. See [jxl/README.md](jxl/README.md). | `scripts/fixtures/jxl.sh` |
+| `png/` | PNG fixtures, mostly converted from the JPEG XL fixtures. See [png/README.md](png/README.md). | `scripts/fixtures/png.sh` |
+| `jpeg/` | JPEG fixtures, mostly converted from the JPEG XL fixtures, and gain map files. See [jpeg/README.md](jpeg/README.md). | `scripts/fixtures/jpeg.sh` |
+| `tiff/` | TIFF fixtures, mostly converted from the JPEG XL fixtures. See [tiff/README.md](tiff/README.md). | `scripts/fixtures/tiff.sh` |
+| `exr/` | OpenEXR fixtures, mostly converted from the JPEG XL fixtures. See [exr/README.md](exr/README.md). | `scripts/fixtures/exr.sh` |
 
-From the repository root, run:
+## Naming
 
-```sh
-scripts/generate-decode-fixtures.sh
-```
+File names are lowercase kebab-case. The image content comes first, then the
+primaries, transfer function and feature. `-xyb` comes last and marks lossy
+XYB VarDCT JPEG XL files.
 
-The script overwrites every generated fixture, then prints its JPEG XL metadata
-and SHA-256 checksum for review. The fixtures were last generated with:
+When a new codec supports a capability, its fixture reuses the shared name with
+its own extension and is encoded from the same source. For example,
+`png/alpha.png` matches `jxl/alpha.jxl`. The shared names are:
 
-- libjxl command-line tools 0.13.0 (`cjxl`, `djxl`, and `jxlinfo`), with OpenEXR input
-  enabled in `cjxl`.
-- ImageMagick 7 with HDRI and the OpenEXR delegate (`magick`). 
-- OpenEXR 3.5.1 (`exrstdattr`), which tags BT.2020 EXR sources. `cjxl` reads an
-  EXR's color space only from its chromaticities and otherwise assumes BT.709.
-- libjpeg-turbo 3.2.0, build 20260630 (`cjpeg`)
-- exif 0.6.22
-- Exiv2 0.28.6
-- `/usr/share/color/icc/colord/AdobeRGB1998.icc`, SHA-256
-  `5bcba9d65c9f106d6b4ad05f477a1457437b7718aa0c903f5f002df1d0f575b5`
+- `pattern-srgb`, `pattern-hlg`, `pattern-pq`, `pattern-gain-map`
+- `grayscale`, `alpha`, `alpha-associated`, `orientation-6`
+- `icc`, `metadata`, `animation`, `cmyk`
+- `hdr-p3-pq`, `hdr-srgb-hlg`, `linear-bt2020`, `linear-highlights`
 
-Review the generated metadata and Git diff, then run `cargo test`.
+Fixtures for codec-specific behavior, such as XYB, hidden frames or the HLG
+headroom of floating-point JPEG XL, stay in that codec's folder only.
 
-## Fixture groups
+## Sources
 
-| Files | Purpose |
+| File | Contents |
 | --- | --- |
-| `test_pattern-{sRGB,HLG,PQ}.jxl` | Identical 16-bit test-pattern samples tagged as sRGB, HLG, and PQ. |
-| `test_pattern-scRGB.jxl`, `test_pattern-scRGB-xyb.jxl`, `test_pattern-linear.jxl` | HLG pattern decoded to linear light: non-XYB FP16 scRGB (T=1,000, white=12.5), XYB scRGB (T=80), and normalized BT.2020 FP16 (T=1,000). All describe the HLG pattern's absolute colors. |
-| `test_pattern-gain-map.jxl` | SDR BT.2020/BT.709 base image of the test pattern with an ISO 21496-1 gain map in a `jhgm` box (8-bit RGB, per-channel gamma, 1/64 offsets, gains in the base color space). The gain map reconstructs the 1,000-nit HLG pattern, 2.3 stops above the 203-nit white. |
-| `linear-highlights.jxl` | 7x2 default-target FP16 linear BT.2020 patches peaking at 4.0, so the measured 812-nit peak differs from the 255-nit metadata and the 1,000-nit fallback. |
-| `linear-xyb-sdr.jxl` | Lossy XYB linear sRGB stripes with the default target. VarDCT overshoot lifts the decoded peak above white although the source never exceeds 1.0. |
-| `ramp-hlg-*.jxl`, `ramp-pq-*.jxl` | Linear-in-luminance HDR ramps with explicit or default intensity targets. |
-| `grayscale.jxl`, `linear-bt2020.jxl`, `reference-{hlg,pq}.jxl` | Basic channel and enumerated color-space handling. |
-| `oriented.jxl`, `alpha.jxl`, `associated-alpha.jxl`, `animation.jxl` | Orientation, alpha, and animation decoding. |
-| `icc.jxl`, `exif-common.jxl`, `xmp-rating.jxl` | Embedded ICC, EXIF, and XMP metadata. |
-| `icc-vardct.jxl` | XYB VarDCT output whose actual color profile differs from its embedded Adobe RGB source profile. |
-| `hdr-{sRGB,P3}-{PQ,HLG}.jxl` | Floating-point PQ/HLG with sRGB and P3 primaries, requiring gamut conversion after inverse transfer. Their content peaks lie above (PQ) or far below (HLG) the 1,000-nit target. |
-| `hlg-extended.jxl` | 109% HLG headroom |
-| `hdr-vardct-PQ.jxl`, `gray-hdr-vardct-{PQ,HLG}.jxl` | HDR VarDCT, including non-D65 grayscale whose actual output is already display-linear. |
-| `animation-multi-frame.jxl` | Two displayable frames. Tests truncate or corrupt the later frame to verify early stopping. |
-| `exif-common.raw`, `xmp-rating-3.br` | EXIF box payload and compressed XMP payload used to construct finite, EOF-sized, and truncated metadata boxes in tests. |
-| `zeros-32mib.br` | 27 bytes of Brotli that expand to 32 MiB, above the 16 MiB EXIF limit. Tests that compressed metadata is decompressed within its limit. |
+| `rgb.ppm` | 3x2 ASCII RGB: red, green and blue, then white, 50% gray and black. |
+| `grayscale.pgm` | 3x2 ASCII grayscale. |
+| `hdr.pfm` | 3x1 float RGB HDR signals for the gamut-conversion fixtures. |
+| `gray-hdr.pfm` | 3x1 float grayscale HDR signals. |
+| `hlg-extended.pfm` | 3x1 float RGB with HLG signals up to 1.2, above the nominal 1.0. |
 
-The metadata payloads are fixed test inputs and are not regenerated by the
-script. `exif-common.raw` is the decompressed EXIF box payload from
-`exif-common.jxl`, including its four-byte TIFF offset. `xmp-rating-3.br` was
-compressed with Brotli 1.2.0 (`brotli -q 5`) from the XML returned by `xmp()`
-in `tests/decode_metadata.rs`. `zeros-32mib.br` was compressed with
-Brotli 1.2.1 (`brotli -q 11 -w 24`) from 32 MiB of zero bytes.
+The generator scripts create the larger inputs, such as the test pattern and
+the ramps, from ImageMagick formulas.

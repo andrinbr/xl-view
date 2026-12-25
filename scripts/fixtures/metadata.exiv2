@@ -1,0 +1,29 @@
+# The EXIF fields of the metadata fixtures, for `exiv2 -m`.
+set Exif.Image.Make ACME
+set Exif.Image.Model Photon 1
+set Exif.Image.Software Fixture Maker 1.0
+set Exif.Image.Artist Ada Example
+set Exif.Image.Copyright CC0 fixture
+set Exif.Photo.ExposureTime 1/125
+set Exif.Photo.FNumber 28/10
+set Exif.Photo.ISOSpeedRatings 200
+set Exif.Photo.DateTimeOriginal 2026:07:13 12:34:56
+set Exif.Photo.ExposureBiasValue -1/3
+set Exif.Photo.FocalLength 50/1
+set Exif.Photo.LensMake ACME Optics
+set Exif.Photo.LensModel Prime 50
+set Exif.Photo.UserComment retained unparsed field
+set Exif.Photo.OffsetTimeOriginal +02:00
+set Exif.Photo.FocalLengthIn35mmFilm 75
+set Exif.Photo.ExposureProgram 3
+set Exif.Photo.MeteringMode 5
+set Exif.Photo.WhiteBalance 1
+set Exif.Photo.Flash 1
+set Exif.GPSInfo.GPSLatitude 47/1 22/1 109344/10000
+set Exif.GPSInfo.GPSLatitudeRef N
+set Exif.GPSInfo.GPSLongitude 8/1 32/1 2022/100
+set Exif.GPSInfo.GPSLongitudeRef E
+set Exif.GPSInfo.GPSAltitude 4092/10
+set Exif.GPSInfo.GPSAltitudeRef 0
+set Exif.GPSInfo.GPSImgDirection 135/1
+set Exif.GPSInfo.GPSImgDirectionRef M

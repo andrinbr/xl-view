@@ -2,7 +2,7 @@
 # fields such as the version in sync with Cargo.toml.
 name = "xl-view"
 product-name = "XL-View"
-version = "0.7.0"
+version = "0.8.0"
 identifier = "io.github.andrinbr.xl-view"
 description = "A minimalist HDR image viewer optimized for large images"
 authors = ["Andrin Brunner"]
@@ -16,6 +16,10 @@ binaries = [
 
 file-associations = [
     { extensions = ["jxl"], name = "JPEG XL image", role = "viewer" },
+    { extensions = ["png"], name = "PNG image", role = "viewer" },
+    { extensions = ["jpg", "jpeg"], name = "JPEG image", role = "viewer" },
+    { extensions = ["tif", "tiff"], name = "TIFF image", role = "viewer" },
+    { extensions = ["exr"], name = "OpenEXR image", role = "viewer" },
 ]
 
 # `license-file` is intentionally omitted because cargo-packager maps it to

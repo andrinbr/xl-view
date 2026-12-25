@@ -4,10 +4,10 @@ use std::fmt;
 
 use xl_view::color::HDR_REFERENCE_WHITE_NITS;
 
-/// PQ reference white used to convert macOS EDR headroom to absolute luminance.
+/// The PQ luminance macOS shows at SDR white. EDR headroom counts from there.
 ///
-/// Apple defines PQ-to-EDR conversion relative to 100 cd/m², independently of
-/// the application's BT.2100/BT.2408 working-space reference white.
+/// This is independent of the application's BT.2100/BT.2408 working-space
+/// reference white.
 #[cfg(any(test, target_os = "macos"))]
 const MACOS_PQ_REFERENCE_WHITE_NITS: f32 = 100.0;
 
@@ -58,6 +58,7 @@ impl fmt::Display for HdrUnavailableReason {
 #[expect(clippy::struct_field_names)] // The unit stays in each name, as everywhere else.
 pub(super) struct OutputLuminance {
     /// The peak the output is mapped to. The tone mapper and HDR metadata use it.
+    /// It is never below `white_nits`, because the UI is not tone mapped.
     pub(super) peak_nits: f32,
     /// The luminance of working-space white, which UI white also uses.
     pub(super) white_nits: f32,
@@ -156,7 +157,12 @@ pub(super) fn macos_target(
     if !peak_nits.is_finite() {
         return Err(HdrUnavailableReason::InvalidLuminance);
     }
-    Ok(OutputLuminance::fixed_white(peak_nits))
+    // Working-space white goes to SDR white, so images and UI match the desktop.
+    Ok(OutputLuminance {
+        peak_nits,
+        white_nits: MACOS_PQ_REFERENCE_WHITE_NITS,
+        display_peak_nits: peak_nits,
+    })
 }
 
 #[cfg(any(test, target_os = "linux"))]
@@ -242,7 +248,7 @@ mod tests {
     }
 
     #[test]
-    fn macos_bootstraps_with_potential_and_maps_pq_from_100_nits() {
+    fn macos_bootstraps_with_potential_and_presents_white_at_100_nits() {
         assert_eq!(
             reason(macos_target(Some(1.0), Some(2.0))),
             HdrUnavailableReason::DisplayReportsSdr
@@ -277,7 +283,11 @@ mod tests {
         ] {
             assert_eq!(
                 macos_target(Some(potential), Some(current)),
-                Ok(OutputLuminance::fixed_white(peak_nits))
+                Ok(OutputLuminance {
+                    peak_nits,
+                    white_nits: 100.0,
+                    display_peak_nits: peak_nits,
+                })
             );
         }
     }

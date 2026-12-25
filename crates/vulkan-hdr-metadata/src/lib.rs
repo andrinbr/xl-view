@@ -224,11 +224,24 @@ fn try_request_vulkan_device(
             Some(callback),
         )
     }
+    .inspect_err(|error| warn_device_failed(error))
     .ok()?;
     drop(hal_adapter);
 
     // SAFETY: The HAL device belongs to this adapter and matches `descriptor`.
-    unsafe { adapter.create_device_from_hal(hal_device, descriptor) }.ok()
+    unsafe { adapter.create_device_from_hal(hal_device, descriptor) }
+        .inspect_err(|error| warn_device_failed(error))
+        .ok()
+}
+
+fn warn_device_failed(error: &dyn std::error::Error) {
+    // The default log filter of XL-View only shows targets that start with
+    // `xl_view`.
+    tracing::warn!(
+        target: "xl_view::vulkan_hdr_metadata",
+        %error,
+        "failed to create a device with HDR metadata. Using one without it"
+    );
 }
 
 #[cfg(test)]

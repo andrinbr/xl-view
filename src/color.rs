@@ -1,11 +1,11 @@
 //! Color constants, transfer functions, and the CPU reference of xl-view's
 //! display color pipeline.
 //!
-//! The constants, luminance types, transfer functions, and
+//! The constants, luminance types, PQ functions, [`hlg_inverse_oetf`], and
 //! [`hlg_system_gamma`] are production code for the decoder and the GPU
-//! uniforms. [`OutputTransform`] with its tone and gamut mappers,
-//! [`composite_linear`], and [`dither_unorm`] are a CPU reference that the
-//! parity tests compare with the WGSL shaders.
+//! uniforms. The rest is a reference for tests. [`OutputTransform`] with its
+//! tone and gamut mappers, [`composite_linear`], and [`dither_unorm`] repeat
+//! the WGSL shaders on the CPU, so tests can compare the two.
 //!
 //! Decoded RGB is linear BT.2020/D65. A working value of `1.0` is the
 //! fixed [`HDR_REFERENCE_WHITE_NITS`], while [`SourceIntensityTarget`] and
@@ -933,7 +933,7 @@ mod tests {
     }
 
     #[test]
-    fn only_pq_and_hardware_srgb_transforms_remain_finite_and_neutral() {
+    fn white_stays_neutral_in_pq_and_srgb_output() {
         for encoding in [OutputEncoding::Pq, OutputEncoding::SdrSrgbHardware] {
             let output = transform(encoding, 4_000.0, 1_000.0).transform([1.0, 1.0, 1.0, 0.5]);
             assert!(output.iter().all(|value| value.is_finite()));

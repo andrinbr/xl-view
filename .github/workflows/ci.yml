@@ -55,7 +55,7 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Lint shell scripts
-        run: shellcheck scripts/*.sh packaging/linux/appimage/*.sh packaging/macos/*.sh
+        run: shellcheck scripts/fixtures/*.sh packaging/linux/appimage/*.sh packaging/macos/*.sh
 
       - name: Install Vulkan SDK and Lavapipe
         uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # pin v1.8.1

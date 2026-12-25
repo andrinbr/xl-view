@@ -100,6 +100,14 @@ fn background(position: vec2u) -> vec3f {
     return select(vec3f(0.18), vec3f(0.32), alternate == 1u);
 }
 
+// The point of the image that the center of a window pixel shows, in image
+// pixels.
+fn image_position_at(position: vec2u) -> vec2f {
+    let viewport_center = vec2f(f32(params.viewport_width), f32(params.viewport_height)) * 0.5;
+    return vec2f(params.view_center_x, params.view_center_y)
+        + (vec2f(position) + vec2f(0.5) - viewport_center) / params.view_scale;
+}
+
 fn canonical_input(uv: vec2f, position: vec2u) -> vec4f {
     if params.content_mode == CONTENT_EMPTY_STATE {
         return vec4f(vec3f(EMPTY_STATE_GREY), 1.0);
@@ -115,9 +123,7 @@ fn canonical_input(uv: vec2f, position: vec2u) -> vec4f {
         ), 1.0);
     }
 
-    let viewport_center = vec2f(f32(params.viewport_width), f32(params.viewport_height)) * 0.5;
-    let image_position = vec2f(params.view_center_x, params.view_center_y)
-        + (vec2f(position) + vec2f(0.5) - viewport_center) / params.view_scale;
+    let image_position = image_position_at(position);
     // Derive LOD from continuous image coordinates. Tile-local UV wraps at
     // every boundary. Implicit derivatives there see an almost-one-texture
     // jump and incorrectly select the smallest mip for the boundary quad.
@@ -308,9 +314,7 @@ fn composite(canonical: vec4f, background_rgb: vec3f) -> vec3f {
 
 // The blurred backdrop of a frosted panel, with its highlights compressed.
 fn frosted_backdrop(position: vec2u) -> vec3f {
-    let viewport_center = vec2f(f32(params.viewport_width), f32(params.viewport_height)) * 0.5;
-    let image_position = vec2f(params.view_center_x, params.view_center_y)
-        + (vec2f(position) + vec2f(0.5) - viewport_center) / params.view_scale;
+    let image_position = image_position_at(position);
     let image_extent = vec2f(f32(params.image_width), f32(params.image_height));
     let radius = blur_panels.radius / params.view_scale;
     // How much of the image the blur spreads to this pixel, like a blurred
@@ -339,7 +343,8 @@ fn compress_highlights(backdrop: vec3f) -> vec3f {
     return backdrop * (FROSTED_BACKDROP_PEAK / (FROSTED_BACKDROP_PEAK + max(peak, 0.0)));
 }
 
-// Composite before tone mapping, gamut mapping, and transfer encoding.
+// `working` is the image over its background. The UI goes on top after tone
+// and gamut mapping, so those do not change its colors.
 fn output_transform(working: vec3f, ui: vec4f, position: vec2u) -> vec3f {
     let mapped_bt2020 = tone_map_bt2020_max_rgb(
         working * params.presentation_white_nits,
@@ -350,9 +355,7 @@ fn output_transform(working: vec3f, ui: vec4f, position: vec2u) -> vec3f {
     );
     let ui_alpha = clamp(sanitize(ui.a), 0.0, 1.0);
     let ui_linear_bt709 = vec3f(sanitize(ui.r), sanitize(ui.g), sanitize(ui.b));
-    // UI white is presentation white, limited to the output peak. A macOS PQ
-    // target is 100 nits times the current EDR headroom and can lie below it.
-    let ui_white_nits = min(params.presentation_white_nits, params.output_peak_nits);
+    let ui_nits_bt709 = ui_linear_bt709 * params.presentation_white_nits;
 
     if PQ_OUTPUT {
         // PQ retains the BT.2020 destination gamut. Only apply its final
@@ -362,7 +365,7 @@ fn output_transform(working: vec3f, ui: vec4f, position: vec2u) -> vec3f {
             luma_bt2020(mapped_bt2020),
             params.output_peak_nits,
         );
-        let ui_nits = BT709_TO_BT2020 * (ui_linear_bt709 * ui_white_nits);
+        let ui_nits = BT709_TO_BT2020 * ui_nits_bt709;
         let display_nits = image_nits * (1.0 - ui_alpha) + ui_nits;
         return dither_encoded(pq_oetf(display_nits / PQ_PEAK_NITS), position, 10u);
     }
@@ -375,8 +378,7 @@ fn output_transform(working: vec3f, ui: vec4f, position: vec2u) -> vec3f {
         mapped_bt2020,
         params.output_peak_nits,
     );
-    return (image_nits * (1.0 - ui_alpha) + ui_linear_bt709 * ui_white_nits)
-        / params.output_peak_nits;
+    return (image_nits * (1.0 - ui_alpha) + ui_nits_bt709) / params.output_peak_nits;
 }
 
 @fragment

@@ -2,7 +2,7 @@
 # fields such as the version in sync with Cargo.toml.
 name = "xl-view"
 product-name = "XL-View"
-version = "0.7.0"
+version = "0.8.0"
 identifier = "io.github.andrinbr.xl-view"
 description = "A minimalist HDR image viewer optimized for large images"
 authors = ["Andrin Brunner"]
@@ -11,14 +11,15 @@ license-file = "../../LICENSE"
 icons = ["../../assets/icons/io.github.andrinbr.xl-view.png"]
 formats = ["appimage"]
 
-# The main-binary alias makes cargo-packager use the desktop application ID
-# while the desktop entry continues to launch xl-view.
 binaries = [
-    { path = "io.github.andrinbr.xl-view.bin", main = true },
-    { path = "xl-view" },
+    { path = "xl-view", main = true },
 ]
 file-associations = [
     { extensions = ["jxl"], mime-type = "image/jxl", description = "JPEG XL image", name = "JPEG XL image", role = "viewer" },
+    { extensions = ["png"], mime-type = "image/png", description = "PNG image", name = "PNG image", role = "viewer" },
+    { extensions = ["jpg", "jpeg"], mime-type = "image/jpeg", description = "JPEG image", name = "JPEG image", role = "viewer" },
+    { extensions = ["tif", "tiff"], mime-type = "image/tiff", description = "TIFF image", name = "TIFF image", role = "viewer" },
+    { extensions = ["exr"], mime-type = "image/x-exr", description = "OpenEXR image", name = "OpenEXR image", role = "viewer" },
 ]
 
 [deb]

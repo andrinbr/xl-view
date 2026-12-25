@@ -353,6 +353,7 @@ fn section_heading(kind: InfoSectionKind) -> (&'static str, &'static str) {
         InfoSectionKind::Image => (icons::IMAGE, "Image"),
         InfoSectionKind::Source => (icons::CHART_BAR, "Source"),
         InfoSectionKind::Capture => (icons::CAMERA, "Capture"),
+        InfoSectionKind::Location => (icons::MAP_PIN, "Location"),
         InfoSectionKind::Attribution => (icons::USER, "Attribution"),
     }
 }

@@ -1,7 +1,6 @@
 //! Read-only Wayland color-management output discovery.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use wayland_client::protocol::{wl_output, wl_registry};
@@ -45,25 +44,6 @@ struct WaylandLuminances {
 struct Snapshot {
     color_management_present: bool,
     outputs: BTreeMap<u32, OutputSnapshot>,
-}
-
-struct WaylandDisplayInformation<'a> {
-    monitor_name: Option<&'a str>,
-    color_management_present: bool,
-    outputs: &'a BTreeMap<u32, OutputSnapshot>,
-}
-
-// A manual implementation avoids suppressing dead-code warnings for fields
-// whose only consumer is diagnostic Debug formatting.
-impl fmt::Debug for WaylandDisplayInformation<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("WaylandDisplayInformation")
-            .field("monitor_name", &self.monitor_name)
-            .field("color_management_present", &self.color_management_present)
-            .field("outputs", &self.outputs)
-            .finish()
-    }
 }
 
 impl Snapshot {
@@ -133,11 +113,17 @@ impl DisplayTargetProvider {
         }
         if let Err(error) = std::thread::Builder::new()
             .name("xl-view-wayland-color-management".to_owned())
-            .spawn(
-                move || {
-                    while event_queue.blocking_dispatch(&mut state).is_ok() {}
-                },
-            )
+            .spawn(move || {
+                let error = loop {
+                    if let Err(error) = event_queue.blocking_dispatch(&mut state) {
+                        break error;
+                    }
+                };
+                tracing::warn!(
+                    %error,
+                    "stopped monitoring Wayland color-management output changes"
+                );
+            })
         {
             tracing::warn!(%error, "failed to monitor Wayland color-management output changes");
         }
@@ -152,14 +138,7 @@ impl DisplayTargetProvider {
         let snapshot = lock_unpoisoned(&self.snapshot);
         // Include every output, not just the current match. Names and raw
         // luminances make an OutputUnmatched result diagnosable.
-        format!(
-            "{:#?}",
-            WaylandDisplayInformation {
-                monitor_name,
-                color_management_present: snapshot.color_management_present,
-                outputs: &snapshot.outputs,
-            }
-        )
+        format!("window monitor: {monitor_name:?}\n{:#?}", *snapshot)
     }
 }
 
@@ -267,12 +246,9 @@ impl State {
     }
 
     fn commit_luminances(&mut self, key: DescriptionKey, luminances: Option<WaylandLuminances>) {
-        let Some(output) = self.outputs.get_mut(&key.output) else {
+        let Some(output) = self.current_output_mut(key) else {
             return;
         };
-        if output.generation != key.generation {
-            return;
-        }
         output.luminances = luminances;
         self.publish();
     }

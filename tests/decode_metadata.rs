@@ -58,7 +58,7 @@ fn decode_file_bytes(bytes: &[u8], name: &str) -> DecodeResult {
 
 #[test]
 fn eof_metadata_limit_includes_buffered_bytes() {
-    let base = container(&fixture("linear-bt2020.jxl"));
+    let base = container(&fixture("jxl/linear-bt2020.jxl"));
     let limits = DecodeLimits {
         memory_ceiling_bytes: 1024,
     };
@@ -83,7 +83,7 @@ fn eof_metadata_limit_includes_buffered_bytes() {
 fn large_sparse_eof_metadata_stops_reading_at_the_limit() {
     use std::io::Write;
 
-    let mut bytes = container(&fixture("linear-bt2020.jxl"));
+    let mut bytes = container(&fixture("jxl/linear-bt2020.jxl"));
     append_box(&mut bytes, *b"xml ", &[], true);
     let path = std::env::temp_dir().join(format!(
         "xl-view-sparse-metadata-{}.jxl",
@@ -103,7 +103,7 @@ fn large_sparse_eof_metadata_stops_reading_at_the_limit() {
 
 #[test]
 fn ignored_eof_boxes_preserve_pixels_and_completed_metadata() {
-    let raw = fixture("linear-bt2020.jxl");
+    let raw = fixture("jxl/linear-bt2020.jxl");
     let expected = decode_memory(&raw, limits()).unwrap();
     for (ty, payload) in [
         (*b"junk", Vec::new()),
@@ -129,7 +129,7 @@ fn ignored_eof_boxes_preserve_pixels_and_completed_metadata() {
 
 #[test]
 fn truncated_finite_boxes_are_not_mistaken_for_ignored_eof_boxes() {
-    let base = container(&fixture("linear-bt2020.jxl"));
+    let base = container(&fixture("jxl/linear-bt2020.jxl"));
     let mut finite = base.clone();
     append_box(&mut finite, *b"junk", b"abc", false);
     finite.pop();
@@ -151,10 +151,14 @@ fn truncated_finite_boxes_are_not_mistaken_for_ignored_eof_boxes() {
 
 #[test]
 fn finite_and_eof_metadata_are_completed_for_still_images() {
-    let exif = include_bytes!("fixtures/exif-common.raw").to_vec();
-    // animation.jxl has a hidden frame followed by its only displayable frame.
-    // It must complete trailing metadata just like a still image.
-    for raw in [fixture("linear-bt2020.jxl"), fixture("animation.jxl")] {
+    let exif = include_bytes!("fixtures/jxl/exif-common.raw").to_vec();
+    // animation-hidden-frame.jxl has a hidden frame followed by its only
+    // displayable frame. It must complete trailing metadata just like a still
+    // image.
+    for raw in [
+        fixture("jxl/linear-bt2020.jxl"),
+        fixture("jxl/animation-hidden-frame.jxl"),
+    ] {
         for eof in [false, true] {
             for (ty, payload) in [(*b"Exif", exif.as_slice()), (*b"xml ", xmp())] {
                 let mut bytes = container(&raw);
@@ -182,9 +186,9 @@ fn finite_and_eof_metadata_are_completed_for_still_images() {
 #[test]
 fn brotli_metadata_and_eof_buffered_payload_are_completed() {
     // Brotli stream generated with `brotli -q 5` from xmp() above.
-    let compressed = include_bytes!("fixtures/xmp-rating-3.br");
+    let compressed = include_bytes!("fixtures/jxl/xmp-rating-3.br");
     for eof in [false, true] {
-        let mut bytes = container(&fixture("linear-bt2020.jxl"));
+        let mut bytes = container(&fixture("jxl/linear-bt2020.jxl"));
         let mut payload = b"xml ".to_vec();
         payload.extend_from_slice(compressed);
         append_box(&mut bytes, *b"brob", &payload, eof);
@@ -203,7 +207,7 @@ fn brotli_metadata_and_eof_buffered_payload_are_completed() {
 
 #[test]
 fn incomplete_metadata_never_publishes_pixels_or_partial_payloads() {
-    let raw = fixture("linear-bt2020.jxl");
+    let raw = fixture("jxl/linear-bt2020.jxl");
     for ty in [b"Exif", b"xml ", b"brob", b"junk"] {
         let mut bytes = container(&raw);
         append_box(&mut bytes, *ty, xmp(), false);
@@ -226,7 +230,7 @@ fn incomplete_metadata_never_publishes_pixels_or_partial_payloads() {
 #[test]
 fn unreadable_metadata_boxes_leave_the_image_showing() {
     // Brotli stream generated with `brotli -q 11 -w 24` from 32 MiB of zeros.
-    let zeros = include_bytes!("fixtures/zeros-32mib.br");
+    let zeros = include_bytes!("fixtures/jxl/zeros-32mib.br");
     for (ty, compressed, payload, error) in [
         (
             *b"Exif",
@@ -244,7 +248,7 @@ fn unreadable_metadata_boxes_leave_the_image_showing() {
         // allocating the whole 32 MiB.
         (*b"Exif", true, &zeros[..], "compressed box: over budget"),
     ] {
-        let mut bytes = container(&fixture("linear-bt2020.jxl"));
+        let mut bytes = container(&fixture("jxl/linear-bt2020.jxl"));
         if compressed {
             append_box(&mut bytes, *b"brob", &[&ty[..], payload].concat(), true);
         } else {
@@ -257,7 +261,7 @@ fn unreadable_metadata_boxes_leave_the_image_showing() {
 
 #[test]
 fn animation_stops_at_first_frame_with_complete_earlier_metadata() {
-    let raw = fixture("animation-multi-frame.jxl");
+    let raw = fixture("jxl/animation.jxl");
     let expected = decode_memory(&raw, limits()).unwrap();
     let first_frame_end = (1..raw.len())
         .find(|&end| decode_memory(&raw[..end], limits()).is_ok())

@@ -44,9 +44,15 @@ pub(super) fn keyboard_action(
     }
 }
 
-fn is_double_click(previous: Instant, current: Instant) -> bool {
+fn is_double_click(previous: PrimaryPress, current: PrimaryPress) -> bool {
     const MAX_INTERVAL: Duration = Duration::from_millis(300);
-    current.saturating_duration_since(previous) <= MAX_INTERVAL
+    current.instant.saturating_duration_since(previous.instant) <= MAX_INTERVAL
+        && !previous
+            .position
+            .zip(current.position)
+            .is_some_and(|(previous, position)| {
+                crossed_drag_threshold(previous, position, current.scale_factor)
+            })
 }
 
 fn crossed_drag_threshold(
@@ -72,7 +78,7 @@ struct PrimaryPress {
 // Keeps a completed first click while deciding whether the next press is a click or drag.
 #[derive(Debug, Default)]
 pub(super) struct PrimaryClickTracker {
-    last_click: Option<Instant>,
+    last_click: Option<PrimaryPress>,
     press: Option<PrimaryPress>,
 }
 
@@ -110,12 +116,12 @@ impl PrimaryClickTracker {
         };
         if self
             .last_click
-            .is_some_and(|previous| is_double_click(previous, press.instant))
+            .is_some_and(|previous| is_double_click(previous, press))
         {
             self.last_click = None;
             true
         } else {
-            self.last_click = Some(press.instant);
+            self.last_click = Some(press);
             false
         }
     }
@@ -268,15 +274,21 @@ mod tests {
     }
 
     #[test]
-    fn primary_click_tracker_uses_a_300_millisecond_interval() {
+    fn double_clicks_are_two_near_clicks_within_300_milliseconds() {
         let start = Instant::now();
-        for (interval, is_double_click) in [(299, true), (300, true), (301, false)] {
+        for (interval, distance, is_double_click) in [
+            (299, 0.0, true),
+            (300, 0.0, true),
+            (301, 0.0, false),
+            (299, 4.0, true),
+            (299, 5.0, false),
+        ] {
             let mut tracker = PrimaryClickTracker::default();
             tracker.press(start, Some(PhysicalPosition::new(0.0, 0.0)), 1.0);
             assert!(!tracker.release());
             tracker.press(
                 start + Duration::from_millis(interval),
-                Some(PhysicalPosition::new(0.0, 0.0)),
+                Some(PhysicalPosition::new(distance, 0.0)),
                 1.0,
             );
             assert_eq!(tracker.release(), is_double_click);

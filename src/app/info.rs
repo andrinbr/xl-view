@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use xl_view::color::{HDR_REFERENCE_WHITE_NITS, SourceIntensityTarget};
 use xl_view::decode::{DecodedImage, GainMapStatus, SourceColorEncoding, SourceDynamicRange};
-use xl_view::metadata::{ExifMetadata, XmpMetadata};
+use xl_view::metadata::{Direction, ExifMetadata, XmpMetadata};
 use xl_view::units::{
     BYTES_PER_GIB, BYTES_PER_MIB, bytes_to_mib, format_mib, milliseconds, u64_from_usize,
 };
@@ -96,25 +96,25 @@ fn info_sections(
         },
     ];
     let exif = image.metadata.exif.as_ref();
-    let capture_rows = capture_metadata_rows(exif);
-    if !capture_rows.is_empty() {
-        sections.push(InfoSection {
-            kind: InfoSectionKind::Capture,
-            rows: text_rows(capture_rows),
-        });
-    }
-    let attribution_rows = attribution_metadata_rows(exif, image.metadata.xmp.as_ref());
-    if !attribution_rows.is_empty() {
-        sections.push(InfoSection {
-            kind: InfoSectionKind::Attribution,
-            rows: text_rows(attribution_rows),
-        });
+    let xmp = image.metadata.xmp.as_ref();
+    for (kind, rows) in [
+        (InfoSectionKind::Capture, capture_metadata_rows(exif)),
+        (InfoSectionKind::Location, location_metadata_rows(exif)),
+        (
+            InfoSectionKind::Attribution,
+            attribution_metadata_rows(exif, xmp),
+        ),
+    ] {
+        if !rows.is_empty() {
+            let rows = text_rows(rows);
+            sections.push(InfoSection { kind, rows });
+        }
     }
     sections
 }
 
-/// The intensity target of a PQ or HLG source, or the headroom of the image
-/// that a gain map reconstructs. The histogram marks it.
+/// The declared intensity target of a PQ or HLG source, or the headroom of
+/// the image that a gain map reconstructs. The histogram marks it.
 fn histogram_target(image: &DecodedImage) -> Option<SourceIntensityTarget> {
     match image.gain_map {
         Some(GainMapStatus::Applied { headroom_stops, .. }) if headroom_stops > 0.0 => {
@@ -124,11 +124,12 @@ fn histogram_target(image: &DecodedImage) -> Option<SourceIntensityTarget> {
         }
         // The SDR image reconstructed from an HDR base has no headroom to mark.
         Some(GainMapStatus::Applied { .. }) => None,
-        _ => matches!(
-            image.source_dynamic_range,
-            SourceDynamicRange::Pq | SourceDynamicRange::Hlg
-        )
-        .then_some(image.intensity_target),
+        _ => image.intensity_target.filter(|_| {
+            matches!(
+                image.source_dynamic_range,
+                SourceDynamicRange::Pq | SourceDynamicRange::Hlg
+            )
+        }),
     }
 }
 
@@ -144,9 +145,9 @@ fn source_peak_summary(image: &DecodedImage) -> String {
             let suffix = if unit.assumed { ", assumed" } else { "" };
             format!("unit {:.0} nits{suffix}", unit.nits)
         }),
-        SourceDynamicRange::Pq | SourceDynamicRange::Hlg => {
-            Some(format!("target {:.0} nits", image.intensity_target.nits()))
-        }
+        SourceDynamicRange::Pq | SourceDynamicRange::Hlg => image
+            .intensity_target
+            .map(|target| format!("target {:.0} nits", target.nits())),
     };
     match reference {
         Some(reference) => format!("{peak:.0} nits ({reference})"),
@@ -255,55 +256,171 @@ fn dimensions_summary(width: u32, height: u32) -> String {
     format!("{width} x {height} ({megapixels:.1} MP)")
 }
 
+/// Leaves out zero exposure bias, automatic white balance and an unfired flash,
+/// to keep the sidebar short.
 fn capture_metadata_rows(exif: Option<&ExifMetadata>) -> Vec<(String, String)> {
     let Some(exif) = exif else {
         return Vec::new();
     };
 
     let mut rows = Vec::new();
-    if let Some(camera) =
-        combined_exif_name(exif.camera_make.as_deref(), exif.camera_model.as_deref())
-    {
-        rows.push(("Camera".to_owned(), camera));
-    }
-    if let Some(lens) = combined_exif_name(exif.lens_make.as_deref(), exif.lens_model.as_deref()) {
-        rows.push(("Lens".to_owned(), lens));
-    }
-    if let Some(captured_at) = &exif.captured_at {
-        rows.push(("Captured".to_owned(), format_exif_datetime(captured_at)));
-    }
-
-    if let Some(seconds) = exif.exposure_time_seconds.filter(|value| *value > 0.0) {
-        rows.push(("Shutter".to_owned(), format_exposure_time(seconds)));
-    }
-    if let Some(f_number) = exif.aperture_f_number.filter(|value| *value > 0.0) {
-        rows.push((
-            "Aperture".to_owned(),
-            format!("f/{}", format_decimal(f_number)),
-        ));
-    }
-    if let Some(iso) = exif.iso_speed.filter(|value| *value > 0) {
-        rows.push(("ISO".to_owned(), iso.to_string()));
-    }
-    if let Some(focal_length) = exif.focal_length_mm.filter(|value| *value > 0.0) {
-        rows.push((
-            "Focal length".to_owned(),
-            format!("{} mm", format_decimal(focal_length)),
-        ));
-    }
-    if let Some(bias) = exif.exposure_bias_ev.filter(|value| value.is_finite()) {
-        rows.push(("Exposure bias".to_owned(), format!("{bias:+.1} EV")));
-    }
+    let mut row = |label: &str, value: Option<String>| {
+        if let Some(value) = value {
+            rows.push((label.to_owned(), value));
+        }
+    };
+    row(
+        "Camera",
+        combined_exif_name(exif.camera_make.as_deref(), exif.camera_model.as_deref()),
+    );
+    row(
+        "Lens",
+        combined_exif_name(exif.lens_make.as_deref(), exif.lens_model.as_deref()),
+    );
+    row("Focal length", focal_length_summary(exif));
+    row("Exposure", exposure_summary(exif));
+    row(
+        "Captured",
+        exif.captured_at.as_deref().map(|captured_at| {
+            format_exif_datetime(captured_at, exif.captured_at_offset.as_deref())
+        }),
+    );
+    row(
+        "Exposure bias",
+        exif.exposure_bias_ev
+            // Smaller values would show as zero.
+            .filter(|bias| bias.abs() >= 0.05)
+            .map(|bias| format!("{bias:+.1} EV")),
+    );
+    row(
+        "Program",
+        exif.exposure_program
+            .and_then(exposure_program_name)
+            .map(str::to_owned),
+    );
+    row(
+        "Metering",
+        exif.metering_mode
+            .and_then(metering_mode_name)
+            .map(str::to_owned),
+    );
+    row(
+        "White balance",
+        (exif.white_balance == Some(1)).then(|| "Manual".to_owned()),
+    );
+    row(
+        "Flash",
+        exif.flash
+            .filter(|flash| flash & 1 != 0)
+            .map(|_| "Fired".to_owned()),
+    );
     // Partly parsed EXIF keeps the fields that could be read, so the error
     // follows them instead of replacing them.
-    if let Some(error) = &exif.parse_error {
+    row(
+        "Status",
+        exif.parse_error
+            .as_ref()
+            .map(|error| format!("Failed to parse embedded EXIF ({error})")),
+    );
+    rows
+}
+
+/// The focal length with its full-frame equivalent, unless they differ by less
+/// than 1 mm. Cameras round the equivalent to whole millimeters, up or down.
+fn focal_length_summary(exif: &ExifMetadata) -> Option<String> {
+    let focal_length = exif.focal_length_mm.filter(|value| *value > 0.0)?;
+    let equivalent = exif
+        .focal_length_35mm_equivalent
+        .filter(|value| *value > 0 && (f64::from(*value) - focal_length).abs() >= 1.0)
+        .map_or_else(String::new, |value| format!(" ({value} mm full frame)"));
+    Some(format!("{} mm{equivalent}", format_decimal(focal_length)))
+}
+
+/// The shutter speed, aperture and ISO, as far as they are known.
+fn exposure_summary(exif: &ExifMetadata) -> Option<String> {
+    let positive = |value: &f64| *value > 0.0;
+    let parts = [
+        exif.exposure_time_seconds
+            .filter(positive)
+            .map(format_exposure_time),
+        exif.aperture_f_number
+            .filter(positive)
+            .map(|f_number| format!("f/{}", format_decimal(f_number))),
+        exif.iso_speed
+            .filter(|iso| *iso > 0)
+            .map(|iso| format!("ISO {iso}")),
+    ];
+    let summary = parts.into_iter().flatten().collect::<Vec<_>>().join(", ");
+    (!summary.is_empty()).then_some(summary)
+}
+
+fn exposure_program_name(program: u32) -> Option<&'static str> {
+    Some(match program {
+        1 => "Manual",
+        2 => "Auto",
+        3 => "Aperture priority",
+        4 => "Shutter priority",
+        5 => "Creative",
+        6 => "Action",
+        7 => "Portrait",
+        8 => "Landscape",
+        _ => return None,
+    })
+}
+
+fn metering_mode_name(mode: u32) -> Option<&'static str> {
+    Some(match mode {
+        1 => "Average",
+        2 => "Center-weighted average",
+        3 => "Spot",
+        4 => "Multi-spot",
+        5 => "Multi-segment",
+        6 => "Partial",
+        _ => return None,
+    })
+}
+
+fn location_metadata_rows(exif: Option<&ExifMetadata>) -> Vec<(String, String)> {
+    let Some(location) = exif.and_then(|exif| exif.location) else {
+        return Vec::new();
+    };
+    let latitude_reference = if location.latitude < 0.0 { "S" } else { "N" };
+    let longitude_reference = if location.longitude < 0.0 { "W" } else { "E" };
+    let mut rows = vec![(
+        "Coordinates".to_owned(),
+        format!(
+            "{:.5}° {latitude_reference}, {:.5}° {longitude_reference}",
+            location.latitude.abs(),
+            location.longitude.abs()
+        ),
+    )];
+    if let Some(altitude) = location.altitude_meters {
+        // Adding zero turns a rounded -0 into 0.
         rows.push((
-            "Status".to_owned(),
-            format!("Failed to parse embedded EXIF ({error})"),
+            "Altitude".to_owned(),
+            format!("{:.0} m", altitude.round() + 0.0),
         ));
     }
-
+    if let Some(direction) = location.direction {
+        rows.push(("Direction".to_owned(), format_direction(direction)));
+    }
     rows
+}
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0 to 360 degrees.
+fn format_direction(direction: Direction) -> String {
+    const COMPASS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    let point = COMPASS[(direction.degrees / 45.0).round() as usize % COMPASS.len()];
+    // True north is the usual reference.
+    let reference = if direction.magnetic {
+        " (magnetic)"
+    } else {
+        ""
+    };
+    format!(
+        "{:.0}° {point}{reference}",
+        direction.degrees.round() % 360.0
+    )
 }
 
 fn attribution_metadata_rows(
@@ -328,14 +445,30 @@ fn attribution_metadata_rows(
     rows
 }
 
-fn format_exif_datetime(value: &str) -> String {
-    exif::DateTime::from_ascii(value.as_bytes())
-        .map_or_else(|_| value.to_owned(), |date| date.to_string())
+/// The date and time with its UTC offset, if that is valid.
+fn format_exif_datetime(value: &str, offset: Option<&str>) -> String {
+    let Ok(date) = exif::DateTime::from_ascii(value.as_bytes()) else {
+        return value.to_owned();
+    };
+    let offset = offset.filter(|offset| {
+        matches!(
+            offset.as_bytes(),
+            [
+                b'+' | b'-',
+                b'0'..=b'1',
+                b'0'..=b'9',
+                b':',
+                b'0'..=b'5',
+                b'0'..=b'9'
+            ]
+        )
+    });
+    offset.map_or_else(|| date.to_string(), |offset| format!("{date} {offset}"))
 }
 
 fn xmp_rating_row(xmp: Option<&XmpMetadata>) -> Option<(String, String)> {
     let rating = xmp?.rating?;
-    let value = if rating.is_sign_negative() {
+    let value = if rating < 0.0 {
         "Rejected".to_owned()
     } else if rating.abs() < f64::EPSILON {
         "Unrated".to_owned()
@@ -350,10 +483,21 @@ fn xmp_rating_row(xmp: Option<&XmpMetadata>) -> Option<(String, String)> {
     Some(("Rating".to_owned(), value))
 }
 
-fn combined_exif_name(first: Option<&str>, second: Option<&str>) -> Option<String> {
-    match (first, second) {
-        (Some(first), Some(second)) if second.starts_with(first) => Some(second.to_owned()),
-        (Some(first), Some(second)) => Some(format!("{first} {second}")),
+/// The make and model. The make is left out if the model starts with its
+/// first word, as in "NIKON CORPORATION" and "NIKON D850".
+fn combined_exif_name(make: Option<&str>, model: Option<&str>) -> Option<String> {
+    match (make, model) {
+        (Some(make), Some(model)) => {
+            let brand = make.split_once(' ').map_or(make, |(brand, _)| brand);
+            let repeated = model
+                .get(..brand.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(brand));
+            Some(if repeated {
+                model.to_owned()
+            } else {
+                format!("{make} {model}")
+            })
+        }
         (Some(value), None) | (None, Some(value)) => Some(value.to_owned()),
         (None, None) => None,
     }
@@ -363,8 +507,8 @@ fn format_exposure_time(seconds: f64) -> String {
     if seconds < 1.0 {
         let reciprocal = 1.0 / seconds;
         let rounded = reciprocal.round();
-        // Short exposures always read as a fraction, as in exiftool. Two
-        // decimals would show 32/10000 s as "0 s".
+        // Short exposures always read as a fraction. Two decimals would show
+        // 32/10000 s as "0 s".
         if seconds <= 0.25 || (reciprocal - rounded).abs() < 0.05 {
             return format!("1/{rounded:.0} s");
         }
@@ -383,6 +527,7 @@ fn format_decimal(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use xl_view::decode::{DecodeLimits, decode_file};
+    use xl_view::metadata::Location;
     use xl_view::units::mib_to_bytes;
 
     use super::*;
@@ -483,65 +628,158 @@ mod tests {
 
     #[test]
     fn embedded_metadata_is_grouped_and_missing_fields_are_omitted() {
+        let text = |text: &str| Some(text.to_owned());
+        let rows = |rows: &[(&str, &str)]| {
+            rows.iter()
+                .map(|(label, value)| ((*label).to_owned(), (*value).to_owned()))
+                .collect::<Vec<_>>()
+        };
         let exif = ExifMetadata {
             aperture_f_number: Some(2.8),
-            artist: Some("Ada Example".to_owned()),
-            camera_make: Some("ACME".to_owned()),
-            camera_model: Some("ACME Photon 1".to_owned()),
-            captured_at: Some("2026:07:13 12:34:56".to_owned()),
-            copyright: Some("CC0 fixture".to_owned()),
+            artist: text("Ada Example"),
+            camera_make: text("ACME"),
+            camera_model: text("ACME Photon 1"),
+            captured_at: text("2026:07:13 12:34:56"),
+            captured_at_offset: text("+02:00"),
+            copyright: text("CC0 fixture"),
             exposure_bias_ev: Some(-1.0 / 3.0),
+            exposure_program: Some(3),
             exposure_time_seconds: Some(1.0 / 125.0),
+            flash: Some(0b1_1001),
+            focal_length_35mm_equivalent: Some(75),
             focal_length_mm: Some(50.0),
             iso_speed: Some(200),
-            lens_make: None,
-            lens_model: Some("Prime 50".to_owned()),
-            parse_error: None,
-            software: None,
+            lens_model: text("Prime 50"),
+            metering_mode: Some(5),
+            software: text("Fixture Maker 1.0"),
+            white_balance: Some(1),
+            ..ExifMetadata::default()
         };
         assert_eq!(
             capture_metadata_rows(Some(&exif)),
-            [
-                ("Camera".to_owned(), "ACME Photon 1".to_owned()),
-                ("Lens".to_owned(), "Prime 50".to_owned()),
-                ("Captured".to_owned(), "2026-07-13 12:34:56".to_owned()),
-                ("Shutter".to_owned(), "1/125 s".to_owned()),
-                ("Aperture".to_owned(), "f/2.8".to_owned()),
-                ("ISO".to_owned(), "200".to_owned()),
-                ("Focal length".to_owned(), "50 mm".to_owned()),
-                ("Exposure bias".to_owned(), "-0.3 EV".to_owned()),
-            ]
+            rows(&[
+                ("Camera", "ACME Photon 1"),
+                ("Lens", "Prime 50"),
+                ("Focal length", "50 mm (75 mm full frame)"),
+                ("Exposure", "1/125 s, f/2.8, ISO 200"),
+                ("Captured", "2026-07-13 12:34:56 +02:00"),
+                ("Exposure bias", "-0.3 EV"),
+                ("Program", "Aperture priority"),
+                ("Metering", "Multi-segment"),
+                ("White balance", "Manual"),
+                ("Flash", "Fired"),
+            ])
         );
         assert_eq!(
             attribution_metadata_rows(Some(&exif), None),
-            [
-                ("Artist".to_owned(), "Ada Example".to_owned()),
-                ("Copyright".to_owned(), "CC0 fixture".to_owned()),
-            ]
+            rows(&[
+                ("Artist", "Ada Example"),
+                ("Copyright", "CC0 fixture"),
+                ("Software", "Fixture Maker 1.0"),
+            ])
         );
-        assert_eq!(capture_metadata_rows(None), []);
-        assert_eq!(attribution_metadata_rows(None, None), []);
 
-        let mut empty = exif.clone();
-        empty.aperture_f_number = None;
-        empty.artist = None;
-        empty.camera_make = None;
-        empty.camera_model = None;
-        empty.captured_at = None;
-        empty.copyright = None;
-        empty.exposure_bias_ev = None;
-        empty.exposure_time_seconds = None;
-        empty.focal_length_mm = None;
-        empty.iso_speed = None;
-        empty.lens_make = None;
-        empty.lens_model = None;
-        empty.software = None;
-        assert_eq!(capture_metadata_rows(Some(&empty)), []);
-        assert_eq!(attribution_metadata_rows(Some(&empty), None), []);
+        // A lens without aperture and focal length, on a camera at its defaults.
+        let defaults = ExifMetadata {
+            aperture_f_number: Some(0.0),
+            exposure_bias_ev: Some(0.0),
+            exposure_program: Some(0),
+            exposure_time_seconds: Some(1.0 / 125.0),
+            flash: Some(0b1_0000),
+            focal_length_35mm_equivalent: Some(0),
+            focal_length_mm: Some(0.0),
+            iso_speed: Some(200),
+            metering_mode: Some(0),
+            white_balance: Some(0),
+            ..ExifMetadata::default()
+        };
+        assert_eq!(
+            capture_metadata_rows(Some(&defaults)),
+            rows(&[("Exposure", "1/125 s, ISO 200")])
+        );
+        for exif in [None, Some(&ExifMetadata::default())] {
+            assert_eq!(capture_metadata_rows(exif), []);
+            assert_eq!(location_metadata_rows(exif), []);
+            assert_eq!(attribution_metadata_rows(exif, None), []);
+        }
+    }
 
-        assert_eq!(format_exif_datetime("not a date"), "not a date".to_owned());
+    #[test]
+    fn exif_values_are_formatted_for_reading() {
+        assert_eq!(format_exif_datetime("not a date", None), "not a date");
+        for invalid in ["+2", "+99:99"] {
+            assert_eq!(
+                format_exif_datetime("2026:07:13 12:34:56", Some(invalid)),
+                "2026-07-13 12:34:56"
+            );
+        }
         assert_eq!(format_exposure_time(32.0 / 10_000.0), "1/313 s");
         assert_eq!(format_exposure_time(0.22), "1/5 s");
+
+        let focal_length = |focal_length_mm, equivalent| {
+            focal_length_summary(&ExifMetadata {
+                focal_length_35mm_equivalent: Some(equivalent),
+                focal_length_mm: Some(focal_length_mm),
+                ..ExifMetadata::default()
+            })
+            .unwrap()
+        };
+        assert_eq!(focal_length(67.6, 67), "67.6 mm");
+        assert_eq!(focal_length(6.81, 24), "6.81 mm (24 mm full frame)");
+
+        for (make, model, name) in [
+            ("NIKON CORPORATION", "NIKON D850", "NIKON D850"),
+            ("FUJIFILM", "Fujifilm X-T5", "Fujifilm X-T5"),
+            ("SONY", "ILCE-7RM5", "SONY ILCE-7RM5"),
+            // A model shorter than the make, and one cut within a character.
+            ("SONY", "A1", "SONY A1"),
+            ("ab", "aé", "ab aé"),
+        ] {
+            assert_eq!(
+                combined_exif_name(Some(make), Some(model)).as_deref(),
+                Some(name)
+            );
+        }
+    }
+
+    #[test]
+    fn location_rows_name_the_hemispheres_and_the_compass_point() {
+        let rows = |latitude, longitude, altitude_meters, direction| {
+            let exif = ExifMetadata {
+                location: Some(Location {
+                    altitude_meters,
+                    direction,
+                    latitude,
+                    longitude,
+                }),
+                ..ExifMetadata::default()
+            };
+            location_metadata_rows(Some(&exif))
+                .into_iter()
+                .map(|(label, value)| format!("{label}: {value}"))
+                .collect::<Vec<_>>()
+        };
+        let direction = |degrees, magnetic| Some(Direction { degrees, magnetic });
+        assert_eq!(
+            rows(46.519_65, 6.632_27, Some(495.4), direction(135.0, false)),
+            [
+                "Coordinates: 46.51965° N, 6.63227° E",
+                "Altitude: 495 m",
+                "Direction: 135° SE",
+            ]
+        );
+        assert_eq!(
+            rows(-42.4917, -63.5, Some(-40.0), direction(359.9, true)),
+            [
+                "Coordinates: 42.49170° S, 63.50000° W",
+                "Altitude: -40 m",
+                "Direction: 0° N (magnetic)",
+            ]
+        );
+        assert_eq!(
+            rows(0.0, 0.0, Some(-0.3), None),
+            ["Coordinates: 0.00000° N, 0.00000° E", "Altitude: 0 m"]
+        );
     }
 
     #[test]
@@ -610,52 +848,54 @@ mod tests {
             Some(("Rating".to_owned(), "Rejected".to_owned()))
         );
 
-        let unrated = XmpMetadata {
-            parse_error: None,
-            rating: Some(0.0),
-        };
-        assert_eq!(
-            xmp_rating_row(Some(&unrated)),
-            Some(("Rating".to_owned(), "Unrated".to_owned()))
-        );
+        for zero in [0.0, -0.0] {
+            let unrated = XmpMetadata {
+                parse_error: None,
+                rating: Some(zero),
+            };
+            assert_eq!(
+                xmp_rating_row(Some(&unrated)),
+                Some(("Rating".to_owned(), "Unrated".to_owned()))
+            );
+        }
     }
 
     #[test]
     fn decoded_source_rows_use_the_renderers_peak_with_linear_unit_or_hdr_target() {
         for (name, range, peak, hdr) in [
             (
-                "test_pattern-scRGB.jxl",
+                "jxl/pattern-scrgb.jxl",
                 "HDR (Linear transfer)",
                 "1000 nits (unit 80 nits)",
                 true,
             ),
             (
-                "linear-bt2020.jxl",
+                "jxl/linear-bt2020.jxl",
                 "SDR (Linear transfer)",
                 "203 nits (unit 203 nits, assumed)",
                 false,
             ),
             (
-                "linear-highlights.jxl",
+                "jxl/linear-highlights.jxl",
                 "HDR (Linear transfer)",
                 "812 nits (unit 203 nits, assumed)",
                 true,
             ),
             // Tone mapping still uses the measured overshoot, without an HDR claim.
             (
-                "linear-xyb-sdr.jxl",
+                "jxl/linear-stripes-xyb.jxl",
                 "SDR (Linear transfer)",
                 "204 nits (unit 203 nits, assumed)",
                 false,
             ),
             (
-                "test_pattern-sRGB.jxl",
+                "jxl/pattern-srgb.jxl",
                 "SDR (sRGB transfer)",
                 "203 nits",
                 false,
             ),
             (
-                "test_pattern-HLG.jxl",
+                "jxl/pattern-hlg.jxl",
                 "HDR (HLG transfer)",
                 "1000 nits (target 1000 nits)",
                 true,
@@ -663,13 +903,13 @@ mod tests {
             // PQ and HLG content can exceed or stay far below the target that
             // supports their HDR claim.
             (
-                "hdr-P3-PQ.jxl",
+                "jxl/hdr-p3-pq.jxl",
                 "HDR (PQ transfer)",
                 "1531 nits (target 1000 nits)",
                 true,
             ),
             (
-                "hdr-sRGB-HLG.jxl",
+                "jxl/hdr-srgb-hlg.jxl",
                 "HDR (HLG transfer)",
                 "211 nits (target 1000 nits)",
                 true,
@@ -772,7 +1012,7 @@ mod tests {
             (rows, histogram)
         };
         let row = |label: &str, value: &str| InfoRow::Text(label.to_owned(), value.to_owned());
-        let path = fixture_path("test_pattern-gain-map.jxl");
+        let path = fixture_path("jxl/pattern-gain-map.jxl");
         // The reconstructed image names the base image's transfer and the gain
         // map, and reports its measured peak without an intensity target. The
         // histogram of the decoded rendition follows the peak and marks the
@@ -802,7 +1042,7 @@ mod tests {
             ]
         );
         // Files without a gain map have no such row.
-        let (rows, _) = source_rows(&fixture_path("test_pattern-sRGB.jxl"), Rendition::Sdr, None);
+        let (rows, _) = source_rows(&fixture_path("jxl/pattern-srgb.jxl"), Rendition::Sdr, None);
         assert_eq!(rows.len(), 4);
     }
 }

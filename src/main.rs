@@ -20,13 +20,23 @@ use clap::Parser;
 
 #[cfg(target_os = "linux")]
 const APPLICATION_ID: &str = "io.github.andrinbr.xl-view";
+// See COPYRIGHT for the terms on using the XL-View name and logo.
 const APPLICATION_NAME: &str = "XL-View";
 
 fn main() -> ExitCode {
+    // Attach to the parent console on Windows so output reaches it, but only when
+    // the parent passed no output handles. Redirection (`2> log.txt`) passes them,
+    // and attaching would replace them with the console. Debug builds have their
+    // own console and therefore always have handles.
     #[cfg(target_os = "windows")]
-    // Attach to the parent console on windows when one is available. Debug builds
-    // already have a console, so the call fails there and is ignored.
-    let _ = winsafe::AttachConsole(winsafe::PidParent::Parent);
+    {
+        use std::os::windows::io::AsRawHandle;
+        if std::io::stdout().as_raw_handle().is_null()
+            && std::io::stderr().as_raw_handle().is_null()
+        {
+            let _ = winsafe::AttachConsole(winsafe::PidParent::Parent);
+        }
+    }
 
     // Configure diagnostics before starting the application
     diagnostics::initialize_logging();

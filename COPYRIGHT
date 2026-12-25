@@ -5,5 +5,21 @@ Copyright 2026 Andrin Brunner and contributors
 XL-View is licensed under GPL-3.0-only and provided without warranty.
 See LICENSE for the full terms.
 
+Additional terms under GPL-3.0 section 7:
+
+Section 7(c): Distributed modified versions must be clearly marked as different
+from the original XL-View and must not misrepresent their origin.
+
+Section 7(e): No rights are granted under trademark law to use the XL-View
+name or logo, except that the following may keep them:
+- unmodified copies
+- packages changed only as needed to build XL-View, integrate it with an
+  operating system or backport its fixes
+- forks used to contribute changes to XL-View that do not publish their own
+  releases
+
+Trademark policy: All other distributed modified versions need a different name
+and logo.
+
 Individual files and bundled third-party components may carry additional
 copyright and license notices. Those notices remain applicable.

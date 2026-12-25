@@ -15,7 +15,6 @@
 use std::collections::VecDeque;
 use std::io;
 
-use half::prelude::{HalfBitsSliceExt, HalfFloatSliceExt};
 use rayon::prelude::*;
 use xl_view::decode::{
     CANONICAL_BYTES_PER_PIXEL, DecodedTileStore, HALF_CONVERSION_CHUNK_SAMPLES, MAX_FINITE_F16,
@@ -23,6 +22,7 @@ use xl_view::decode::{
 use xl_view::units::{mib_to_usize_bytes, usize_from_u32};
 
 use super::ViewportRequest;
+use crate::gpu::mip::encode_rgba16f_row;
 
 // Small batches expose row-independent work without delaying cancellation.
 // The byte cap prevents unusually wide images from multiplying scratch use.
@@ -575,7 +575,6 @@ fn encode_resampled_row(samples: &mut [RgbaF32], output: &mut [u8], width: u32, 
     debug_assert_eq!(samples.len(), usize_from_u32(width));
     let row_bytes = usize_from_u32(width) * CANONICAL_BYTES_PER_PIXEL;
     let destination = &mut output[usize_from_u32(row) * row_bytes..][..row_bytes];
-    let mut bits = [0_u16; HALF_CONVERSION_CHUNK_SAMPLES];
     for (pixels, encoded) in samples
         .chunks_mut(HALF_CONVERSION_CHUNK_SAMPLES / 4)
         .zip(destination.chunks_mut(HALF_CONVERSION_CHUNK_SAMPLES * std::mem::size_of::<u16>()))
@@ -598,23 +597,19 @@ fn encode_resampled_row(samples: &mut [RgbaF32], output: &mut [u8], width: u32, 
             rgba[2] = sanitize_resampled_color(rgba[2] / overshoot, alpha);
             rgba[3] = alpha;
         }
-
-        let samples = pixels.as_flattened_mut();
-        let bits = &mut bits[..samples.len()];
-        bits.reinterpret_cast_mut::<half::f16>()
-            .convert_from_f32_slice(samples);
-        for (&bits, encoded) in bits.iter().zip(encoded.as_chunks_mut::<2>().0) {
-            *encoded = bits.to_le_bytes();
-        }
+        encode_rgba16f_row(pixels.as_flattened(), encoded);
     }
 }
 
 #[inline]
 fn sanitize_resampled_color(value: f32, alpha: f32) -> f32 {
-    if alpha == 0.0 || !value.is_finite() {
-        0.0
+    // Where nothing covers the background, only added light shows. Values
+    // below 0 are undershoot of the filter there.
+    let minimum = if alpha == 0.0 { 0.0 } else { -MAX_FINITE_F16 };
+    if value.is_finite() {
+        value.clamp(minimum, MAX_FINITE_F16)
     } else {
-        value.clamp(-MAX_FINITE_F16, MAX_FINITE_F16)
+        0.0
     }
 }
 
@@ -1024,7 +1019,8 @@ mod tests {
     #[test]
     fn output_policy_clamps_alpha_and_keeps_rgba16f_finite() {
         let mut samples = [
-            [1.0, 2.0, 3.0, -1.0],
+            // Without coverage only added light is left.
+            [1.0, -2.0, 3.0, -1.0],
             [f32::INFINITY, -140_000.0, 140_000.0, 2.0],
             [f32::NAN, -0.0, f32::MIN_POSITIVE, 0.5],
             [0.333_251_95, -MAX_FINITE_F16, MAX_FINITE_F16, f32::NAN],
@@ -1041,7 +1037,7 @@ mod tests {
             .iter()
             .map(|value| half::f16::from_le_bytes(*value).to_f32())
             .collect();
-        assert_eq!(&output[..4], &[0.0, 0.0, 0.0, 0.0]);
+        assert_eq!(&output[..4], &[1.0, 0.0, 3.0, 0.0]);
         assert_eq!(&output[4..8], &[0.0, -MAX_FINITE_F16, MAX_FINITE_F16, 1.0]);
         assert_eq!(&output[16..20], &[0.5, 0.0, 0.0, 1.0]);
         assert!(output.iter().all(|value| value.is_finite()));

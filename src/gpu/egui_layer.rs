@@ -1,6 +1,6 @@
 //! Draws egui into a texture the size of the window. The presentation
-//! shader then puts it on top of the image, with UI white at HDR reference
-//! white.
+//! shader then puts it on top of the image, with UI white at the presentation
+//! white, limited to the output peak.
 
 use egui_wgpu::{Renderer, RendererOptions, ScreenDescriptor};
 

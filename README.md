@@ -13,8 +13,8 @@
   ![XL-View showing an example image](docs/screenshots/xl-view-example-image.png)
 </div>
 
-XL-View is a native HDR still-image viewer for Linux, Windows, and macOS. It
-targets JPEG XL and handles large images such as panoramas.
+XL-View is a native HDR still-image viewer for Linux, Windows, and macOS,
+built for large images such as panoramas.
 
 ## Features
 
@@ -122,8 +122,7 @@ Options:
   -V, --version                  Print version
 ```
 
-Open an image by passing it on the command line, dropping a `.jxl` file onto
-the window, or pressing `O` / `Ctrl+O` to use the file picker. With no image
+Open an image by passing it on the command line, dropping a supported image onto the window, or pressing `O` / `Ctrl+O` to use the file picker. With no image
 argument, the viewer shows a welcome screen. Use `--diagnostics` to display
 the color-bar test pattern instead.
 
@@ -166,10 +165,13 @@ pin or hide the toolbar, and `--cache` / `--gpu-memory` to tune memory use.
 
 ## Supported image formats
 
-Only JPEG XL (`.jxl`) is supported.
-
-Supported source encodings include SDR, PQ, HLG, gain maps, and linear RGB (including scRGB).
-All can be displayed in either HDR or SDR mode.
+| Format | Encodings |
+| --- | --- |
+| JPEG XL (`.jxl`) | SDR, PQ, HLG, CMYK, gain maps, linear RGB (including scRGB) |
+| PNG (`.png`) | SDR, PQ, HLG |
+| JPEG (`.jpg`, `.jpeg`) | SDR, CMYK, gain maps (Ultra HDR, ISO 21496-1) |
+| TIFF (`.tif`, `.tiff`) | SDR, CMYK, linear RGB (floating point) |
+| OpenEXR (`.exr`) | Linear RGB (floating point) |
 
 ## Troubleshooting
 
@@ -187,7 +189,7 @@ All can be displayed in either HDR or SDR mode.
 
 XL-View works like this (simplified):
 
-1. **Decode:** A JPEG XL file is read on a background worker so the window stays
+1. **Decode:** An image file is read on a background worker so the window stays
    responsive, even for very large images.
 2. **Store:** Each image is converted once into a single high-precision
    (16-bit-per-channel) buffer that the rest of the app draws from.

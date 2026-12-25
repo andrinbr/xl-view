@@ -66,14 +66,16 @@ impl ViewTransform {
         self.scale
     }
 
+    /// The part of the image that is rendered.
     pub fn visible_image_bounds(self) -> ImageBounds {
+        let center = self.center();
         let half_width = f64::from(self.viewport.width) / self.scale / 2.0;
         let half_height = f64::from(self.viewport.height) / self.scale / 2.0;
         ImageBounds {
-            left: (self.center.x - half_width).max(0.0),
-            top: (self.center.y - half_height).max(0.0),
-            right: (self.center.x + half_width).min(f64::from(self.image.width)),
-            bottom: (self.center.y + half_height).min(f64::from(self.image.height)),
+            left: (center.x - half_width).max(0.0),
+            top: (center.y - half_height).max(0.0),
+            right: (center.x + half_width).min(f64::from(self.image.width)),
+            bottom: (center.y + half_height).min(f64::from(self.image.height)),
         }
     }
 
@@ -140,11 +142,12 @@ impl ViewTransform {
         false
     }
 
+    /// Keeps the zoom mode, so a fitted image still follows the window size and
+    /// a 1:1 image the scale factor.
     pub fn pan_by(&mut self, delta_x: f64, delta_y: f64) {
         if !delta_x.is_finite() || !delta_y.is_finite() {
             return;
         }
-        self.mode = ViewMode::Manual;
         self.center.x -= delta_x / self.scale;
         self.center.y -= delta_y / self.scale;
         self.clamp_center();
@@ -243,6 +246,20 @@ mod tests {
         view.set_one_to_one(2.0);
         view.pan_by(-0.6, 0.0);
         assert_near(view.center().x, 2001.5);
+    }
+
+    #[test]
+    fn panning_keeps_fit_and_one_to_one() {
+        let mut view =
+            ViewTransform::fit(PhysicalSize::new(4000, 2000), PhysicalSize::new(1000, 1000));
+        view.pan_by(30.0, 30.0);
+        view.set_viewport(PhysicalSize::new(500, 500));
+        assert_near(view.scale(), 0.125);
+
+        view.set_one_to_one(1.0);
+        view.pan_by(30.0, 30.0);
+        view.set_scale_factor(2.0);
+        assert_near(view.scale(), 2.0);
     }
 
     #[test]
@@ -442,6 +459,12 @@ mod tests {
                 bottom: 1000.0,
             }
         );
+        // An odd height puts the exact center between two pixels.
+        let mut view =
+            ViewTransform::fit(PhysicalSize::new(8192, 1535), PhysicalSize::new(2048, 512));
+        view.set_one_to_one(1.0);
+        assert_near(view.visible_image_bounds().top, 512.0);
+        assert_near(view.visible_image_bounds().bottom, 1024.0);
     }
 
     #[test]

@@ -18,8 +18,8 @@ fn permission_denied() -> FolderReadError {
 struct FakeDecodeState {
     demand_disposition: DecodeQueueDisposition,
     demands: Vec<(PathBuf, ImageKey, u64)>,
-    prefetches: Vec<(PathBuf, ImageKey, u64, u8, u64)>,
-    cancellations: Vec<u64>,
+    prefetches: Vec<(PathBuf, ImageKey, u64, u64)>,
+    cancellations: usize,
     contained: HashSet<ImageKey>,
     renditions: Vec<Rendition>,
     shutdown: bool,
@@ -37,7 +37,7 @@ impl FakeDecodeQueue {
                 demand_disposition,
                 demands: Vec::new(),
                 prefetches: Vec::new(),
-                cancellations: Vec::new(),
+                cancellations: 0,
                 contained: HashSet::new(),
                 renditions: Vec::new(),
                 shutdown: false,
@@ -66,29 +66,21 @@ impl DecodeQueue for FakeDecodeQueue {
         path: PathBuf,
         key: ImageKey,
         prefetch_generation: u64,
-        neighbor_index: u8,
         maximum_retained_bytes: u64,
     ) -> DecodeQueueDisposition {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .prefetches
-            .push((
-                path,
-                key,
-                prefetch_generation,
-                neighbor_index,
-                maximum_retained_bytes,
-            ));
+            .push((path, key, prefetch_generation, maximum_retained_bytes));
         DecodeQueueDisposition::Queued
     }
 
-    fn cancel_queued_prefetches_except(&self, prefetch_generation: u64) {
+    fn cancel_queued(&self) {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .cancellations
-            .push(prefetch_generation);
+            .cancellations += 1;
     }
 
     fn contains(&self, key: &ImageKey) -> bool {
@@ -116,7 +108,7 @@ impl DecodeQueue for FakeDecodeQueue {
 }
 
 fn decoded_fixture() -> (PathBuf, ImageKey, Arc<DecodedImage>) {
-    let path = fixture_path("ramp-pq-1000.jxl");
+    let path = fixture_path("jxl/ramp-pq-1000.jxl");
     let key = ImageKey::from_path(&path).unwrap();
     let image = decode_file(&path, DecodeLimits::from_memory_ceiling_mib(3)).unwrap();
     (path, key, image)
@@ -130,8 +122,8 @@ fn session_with_queued_neighbors() -> (
     PathBuf,
 ) {
     let (anchor_path, anchor_key, image) = decoded_fixture();
-    let preferred = fixture_path("alpha.jxl");
-    let secondary = fixture_path("grayscale.jxl");
+    let preferred = fixture_path("jxl/alpha.jxl");
+    let secondary = fixture_path("jxl/grayscale.jxl");
     let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
     let queue_state = Arc::clone(&queue.state);
     let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
@@ -150,7 +142,6 @@ fn session_with_queued_neighbors() -> (
         direction: Some(FolderDirection::Next),
         remaining: VecDeque::new(),
         protected: Vec::new(),
-        next_neighbor_index: 0,
     });
     session.handle_neighbor_paths(
         7,
@@ -190,10 +181,7 @@ fn current_demand_failure_clears_pending_state_and_reports_the_error() {
     let (path, key, _) = decoded_fixture();
     let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
     let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
-    assert!(matches!(
-        session.select_path(path.clone(), None),
-        SelectionEffect::Pending
-    ));
+    assert!(session.select_path(path.clone(), None).is_none());
 
     let effect = session.handle_decode_completion(DecodeCompletion {
         decode_time: Duration::from_millis(10),
@@ -221,10 +209,11 @@ fn invalid_source_path_reports_status_without_queueing_decode() {
     let queue_state = Arc::clone(&queue.state);
     let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
 
-    assert!(matches!(
-        session.select_path(fixture_path("missing.jxl"), None),
-        SelectionEffect::StatusChanged
-    ));
+    assert!(
+        session
+            .select_path(fixture_path("missing.jxl"), None)
+            .is_none()
+    );
     assert!(session.pending_open.is_none());
     assert_eq!(
         error_notice(&mut session).as_deref(),
@@ -244,15 +233,9 @@ fn stale_demand_failure_does_not_disturb_the_current_selection() {
     let (path, key, _) = decoded_fixture();
     let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
     let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
-    assert!(matches!(
-        session.select_path(path.clone(), None),
-        SelectionEffect::Pending
-    ));
-    assert!(matches!(
-        session.select_path(path.clone(), None),
-        SelectionEffect::Pending
-    ));
-    let status = session.status_message.clone();
+    assert!(session.select_path(path.clone(), None).is_none());
+    assert!(session.select_path(path.clone(), None).is_none());
+    let status = session.status_message();
 
     let effect = session.handle_decode_completion(DecodeCompletion {
         decode_time: Duration::from_millis(10),
@@ -265,7 +248,7 @@ fn stale_demand_failure_does_not_disturb_the_current_selection() {
     });
 
     assert!(matches!(effect, DecodeEffect::None));
-    assert_eq!(session.status_message, status);
+    assert_eq!(session.status_message(), status);
     assert_eq!(session.take_notice(), None);
     assert!(
         session
@@ -330,7 +313,6 @@ fn stale_neighbor_lookup_cannot_queue_prefetch_work() {
         direction: None,
         remaining: VecDeque::new(),
         protected: Vec::new(),
-        next_neighbor_index: 0,
     });
 
     session.handle_neighbor_paths(
@@ -369,7 +351,6 @@ fn neighbor_lookup_start_failure_clears_the_current_plan() {
 #[test]
 fn neighbor_lookup_failure_is_silent_and_clears_the_current_plan() {
     let (mut session, request, queue_state) = session_with_pending_neighbor_lookup();
-    session.status_message = Some("ready".to_owned());
 
     session.handle_neighbor_paths(
         request.generation,
@@ -378,7 +359,6 @@ fn neighbor_lookup_failure_is_silent_and_clears_the_current_plan() {
     );
 
     assert!(session.prefetch_plan.is_none());
-    assert_eq!(session.status_message(), Some("ready"));
     assert_eq!(session.take_notice(), None);
     assert_eq!(
         queue_state
@@ -389,12 +369,12 @@ fn neighbor_lookup_failure_is_silent_and_clears_the_current_plan() {
     );
 }
 
-type QueuedPrefetch = (PathBuf, ImageKey, u64, u8, u64);
+type QueuedPrefetch = (PathBuf, ImageKey, u64, u64);
 
 fn swap_neighbors() -> NeighborPaths {
     NeighborPaths {
-        previous: Some(fixture_path("grayscale.jxl")),
-        next: Some(fixture_path("alpha.jxl")),
+        previous: Some(fixture_path("jxl/grayscale.jxl")),
+        next: Some(fixture_path("jxl/alpha.jxl")),
     }
 }
 
@@ -437,8 +417,7 @@ fn complete_prefetch(
         path: prefetch.0.clone(),
         purpose: DecodePurpose::Prefetch {
             prefetch_generation: prefetch.2,
-            neighbor_index: prefetch.3,
-            maximum_retained_bytes: prefetch.4,
+            maximum_retained_bytes: prefetch.3,
         },
         result,
     });
@@ -468,7 +447,9 @@ fn a_replaced_plans_prefetch_before_the_new_lookup_is_discarded() {
     let state = queue_state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert!(state.cancellations.contains(&session.prefetch_generation));
+    // The selection, its installation, the display change and the installed
+    // swap each cancel older work.
+    assert_eq!(state.cancellations, 4);
     assert_eq!(state.prefetches.len(), 2);
     assert_eq!(state.prefetches[1].0, first.0);
     assert_eq!(state.prefetches[1].2, session.prefetch_generation);
@@ -616,7 +597,6 @@ fn a_failed_swap_lets_the_waiting_plan_look_up_its_neighbors() {
 #[test]
 fn prefetch_failure_is_silent_and_queues_the_second_neighbor() {
     let (mut session, queue_state, _, preferred, secondary) = session_with_queued_neighbors();
-    session.status_message = Some("ready".to_owned());
     let first = queue_state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -630,15 +610,13 @@ fn prefetch_failure_is_silent_and_queues_the_second_neighbor() {
             path: first.0,
             purpose: DecodePurpose::Prefetch {
                 prefetch_generation: first.2,
-                neighbor_index: first.3,
-                maximum_retained_bytes: first.4,
+                maximum_retained_bytes: first.3,
             },
             result: Err(DecodeError::Canceled),
         }),
         DecodeEffect::None
     ));
 
-    assert_eq!(session.status_message(), Some("ready"));
     assert_eq!(session.take_notice(), None);
     let state = queue_state
         .lock()
@@ -646,7 +624,6 @@ fn prefetch_failure_is_silent_and_queues_the_second_neighbor() {
     assert_eq!(state.prefetches.len(), 2);
     assert_eq!(state.prefetches[0].0, preferred);
     assert_eq!(state.prefetches[1].0, secondary);
-    assert_eq!(state.prefetches[1].3, 1);
 }
 
 #[test]
@@ -666,8 +643,7 @@ fn successful_neighbor_prefetches_are_admitted_sequentially() {
         path: first.0,
         purpose: DecodePurpose::Prefetch {
             prefetch_generation: first.2,
-            neighbor_index: first.3,
-            maximum_retained_bytes: first.4,
+            maximum_retained_bytes: first.3,
         },
         result: Ok(Arc::clone(&image)),
     });
@@ -679,7 +655,7 @@ fn successful_neighbor_prefetches_are_admitted_sequentially() {
         .prefetches[1]
         .clone();
     assert_eq!(second.0, secondary);
-    assert!(second.4 < first.4);
+    assert!(second.3 < first.3);
     let secondary_key = second.1.clone();
     session.handle_decode_completion(DecodeCompletion {
         decode_time: Duration::from_millis(10),
@@ -687,8 +663,7 @@ fn successful_neighbor_prefetches_are_admitted_sequentially() {
         path: second.0,
         purpose: DecodePurpose::Prefetch {
             prefetch_generation: second.2,
-            neighbor_index: second.3,
-            maximum_retained_bytes: second.4,
+            maximum_retained_bytes: second.3,
         },
         result: Ok(image),
     });
@@ -699,21 +674,53 @@ fn successful_neighbor_prefetches_are_admitted_sequentially() {
 }
 
 #[test]
+fn a_cached_neighbor_is_not_evicted_to_prefetch_the_other_one() {
+    let (path, key, image) = decoded_fixture();
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let queue_state = Arc::clone(&queue.state);
+    // The cache has room for the shown image and one neighbor.
+    let cache_bytes = u64::try_from(image.memory_cost_bytes * 2).unwrap();
+    let mut session = ImageSession::with_decode_queue(cache_bytes, queue);
+    show(&mut session, &queue_state, &path, &image);
+    let neighbors = swap_neighbors();
+    let cached_key = ImageKey::from_path(neighbors.next.as_ref().unwrap()).unwrap();
+    assert!(session.decoded_cache.admit_inactive(
+        cached_key.clone(),
+        CachedDecodedImage::new(image, Duration::from_millis(5)),
+        &[],
+    ));
+
+    let request = session.begin_neighbor_lookup().unwrap();
+    session.handle_neighbor_paths(request.generation, &key, Ok(neighbors));
+
+    assert!(session.decoded_cache.contains(&cached_key));
+    assert!(session.prefetch_plan.is_none());
+    assert_eq!(
+        queue_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .prefetches,
+        []
+    );
+}
+
+#[test]
 fn demand_selection_preserves_prefetch_promotion() {
     let (path, key, _) = decoded_fixture();
     let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Promoted);
     let queue_state = Arc::clone(&queue.state);
     let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
 
-    assert!(matches!(
-        session.select_path(path.clone(), Some(FolderDirection::Next)),
-        SelectionEffect::Pending
-    ));
+    assert!(
+        session
+            .select_path(path.clone(), Some(FolderDirection::Next))
+            .is_none()
+    );
 
     let state = queue_state
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    assert_eq!(state.cancellations, [1]);
+    assert_eq!(state.cancellations, 1);
     assert_eq!(state.demands.len(), 1);
     assert_eq!(state.demands[0].0, path);
     assert_eq!(state.demands[0].1, key);
@@ -732,18 +739,19 @@ fn cached_selection_installs_shared_image_data() {
         CachedDecodedImage::new(Arc::clone(&image), Duration::from_millis(25)),
     );
 
-    let SelectionEffect::Install(install) = session.select_path(path.clone(), None) else {
+    let Some(install) = session.select_path(path.clone(), None) else {
         panic!("the cached image should be ready to install");
     };
     assert!(Arc::ptr_eq(install.image(), &image));
     assert!(session.loaded_image().is_none());
-    assert_eq!(
-        queue_state
+    {
+        let state = queue_state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .demands,
-        []
-    );
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(state.demands, []);
+        // An older selection that still waits is canceled here too.
+        assert_eq!(state.cancellations, 1);
+    }
 
     session.commit_install(install, true);
 
@@ -774,7 +782,7 @@ fn cached_selection_installs_shared_image_data() {
 }
 
 #[test]
-fn gpu_install_keeps_decoded_pixels_shared_without_a_session_arc() {
+fn session_keeps_no_decoded_image_after_a_gpu_install() {
     let (path, key, image) = decoded_fixture();
     let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
     let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
@@ -784,7 +792,7 @@ fn gpu_install_keeps_decoded_pixels_shared_without_a_session_arc() {
     );
     assert_eq!(Arc::strong_count(&image), 2);
 
-    let SelectionEffect::Install(install) = session.select_path(path, None) else {
+    let Some(install) = session.select_path(path, None) else {
         panic!("the cached image should be ready to install");
     };
     assert_eq!(Arc::strong_count(&image), 3);
@@ -811,12 +819,17 @@ fn navigation_results_ignore_stale_work_and_report_end_or_failure() {
     let request = session
         .begin_navigation(FolderDirection::Next)
         .expect("the current image enables navigation");
+    let found = || FolderPosition {
+        path: fixture_path("jxl/alpha.jxl"),
+        index: 1,
+        count: 2,
+    };
     assert!(matches!(
         session.handle_navigation_result(
             request.generation.wrapping_sub(1),
             request.direction,
             &request.source_path,
-            Ok(Some(fixture_path("alpha.jxl"))),
+            Ok(Some(found())),
         ),
         NavigationEffect::None
     ));
@@ -825,12 +838,12 @@ fn navigation_results_ignore_stale_work_and_report_end_or_failure() {
             request.generation,
             request.direction,
             &request.source_path,
-            Ok(Some(fixture_path("alpha.jxl"))),
+            Ok(Some(found())),
         ),
         NavigationEffect::Select {
+            position,
             direction: FolderDirection::Next,
-            ..
-        }
+        } if position == found()
     ));
 
     let request = session.begin_navigation(FolderDirection::Previous).unwrap();
@@ -868,6 +881,86 @@ fn navigation_results_ignore_stale_work_and_report_end_or_failure() {
 }
 
 #[test]
+fn a_search_without_a_result_keeps_the_pending_open_in_the_title() {
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+    session.current_path = Some(fixture_path("jxl/alpha.jxl"));
+    session.select_path(fixture_path("jxl/ramp-pq-1000.jxl"), None);
+    let opening = Some("Opening ramp-pq-1000.jxl…".to_owned());
+    assert_eq!(session.status_message(), opening);
+
+    let request = session.begin_navigation(FolderDirection::Next).unwrap();
+    assert_eq!(
+        session.status_message().as_deref(),
+        Some("Looking for the next image…")
+    );
+    session.handle_navigation_result(
+        request.generation,
+        request.direction,
+        &request.source_path,
+        Ok(None),
+    );
+    assert_eq!(session.status_message(), opening);
+}
+
+#[test]
+fn navigation_continues_from_a_file_that_is_still_opening() {
+    let (path, _, image) = decoded_fixture();
+    let opening = fixture_path("jxl/alpha.jxl");
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let queue_state = Arc::clone(&queue.state);
+    let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+    let start = |session: &mut ImageSession| {
+        let request = session.begin_navigation(FolderDirection::Next).unwrap();
+        request.source_path
+    };
+    // The first image is still opening.
+    session.select_path(opening.clone(), None);
+    assert_eq!(start(&mut session), opening);
+
+    show(&mut session, &queue_state, &path, &image);
+    session.select_path(opening.clone(), Some(FolderDirection::Next));
+    assert_eq!(start(&mut session), opening);
+
+    // A dropped file does not move navigation before it is shown.
+    session.select_path(opening, None);
+    assert_eq!(start(&mut session), path);
+}
+
+#[test]
+fn navigation_continues_from_a_file_that_failed_to_open() {
+    let (path, _, image) = decoded_fixture();
+    let failed = fixture_path("jxl/alpha.jxl");
+    let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
+    let queue_state = Arc::clone(&queue.state);
+    let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+    let start = |session: &mut ImageSession| {
+        let request = session.begin_navigation(FolderDirection::Next).unwrap();
+        request.source_path
+    };
+    let fail = |session: &mut ImageSession, direction| {
+        session.select_path(failed.clone(), direction);
+        complete_demand(session, &queue_state, Err(DecodeError::Canceled));
+    };
+    fail(&mut session, None);
+    assert_eq!(start(&mut session), failed);
+
+    show(&mut session, &queue_state, &path, &image);
+    assert_eq!(start(&mut session), path);
+
+    // A dropped file does not move navigation away from the shown image.
+    fail(&mut session, None);
+    assert_eq!(start(&mut session), path);
+
+    fail(&mut session, Some(FolderDirection::Next));
+    assert_eq!(start(&mut session), failed);
+
+    // If the failed file was deleted, continue from the shown image.
+    session.navigation_path = Some(fixture_path("missing.jxl"));
+    assert_eq!(start(&mut session), path);
+}
+
+#[test]
 fn navigation_start_failure_only_updates_the_matching_request() {
     let (path, _, _) = decoded_fixture();
     let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
@@ -875,10 +968,10 @@ fn navigation_start_failure_only_updates_the_matching_request() {
     session.current_path = Some(path);
     let stale = session.begin_navigation(FolderDirection::Next).unwrap();
     let current = session.begin_navigation(FolderDirection::Previous).unwrap();
-    let current_status = session.status_message.clone();
+    let current_status = session.status_message();
 
     session.navigation_start_failed(&stale, &"stale thread failure");
-    assert_eq!(session.status_message, current_status);
+    assert_eq!(session.status_message(), current_status);
     assert_eq!(session.take_notice(), None);
 
     session.navigation_start_failed(&current, &"thread unavailable");
@@ -890,7 +983,7 @@ fn navigation_start_failure_only_updates_the_matching_request() {
 }
 
 #[test]
-fn rejected_install_reports_the_gpu_error() {
+fn rejected_install_shows_a_short_error() {
     let (path, key, image) = decoded_fixture();
     let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
     let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
@@ -898,7 +991,7 @@ fn rejected_install_reports_the_gpu_error() {
         key,
         CachedDecodedImage::new(image, Duration::from_millis(25)),
     );
-    let SelectionEffect::Install(install) = session.select_path(path, None) else {
+    let Some(install) = session.select_path(path, None) else {
         panic!("the cached image should be ready to install");
     };
 
@@ -923,7 +1016,7 @@ fn presentation_cancellation_discards_only_the_pending_timing() {
         key,
         CachedDecodedImage::new(Arc::clone(&image), Duration::from_millis(5)),
     );
-    let SelectionEffect::Install(install) = session.select_path(path, None) else {
+    let Some(install) = session.select_path(path, None) else {
         panic!("the cached image should be ready to install");
     };
     session.commit_install(install, true);
@@ -970,7 +1063,7 @@ fn prefetch_uses_navigation_direction_and_defaults_to_next() {
 }
 
 fn gain_map_fixture(rendition: Rendition) -> (PathBuf, ImageKey, Arc<DecodedImage>) {
-    let path = fixture_path("test_pattern-gain-map.jxl");
+    let path = fixture_path("jxl/pattern-gain-map.jxl");
     let key = ImageKey::from_path(&path).unwrap();
     let image = xl_view::decode::decode_memory_with_rendition(
         &std::fs::read(&path).unwrap(),
@@ -1012,10 +1105,7 @@ fn show(
     path: &Path,
     image: &Arc<DecodedImage>,
 ) {
-    assert!(matches!(
-        session.select_path(path.to_owned(), None),
-        SelectionEffect::Pending
-    ));
+    assert!(session.select_path(path.to_owned(), None).is_none());
     let DecodeEffect::Install(install) =
         complete_demand(session, queue_state, Ok(Arc::clone(image)))
     else {
@@ -1151,7 +1241,7 @@ fn a_failed_swap_keeps_the_image_and_waits_for_the_next_display_change() {
     assert!(session.status_message().is_none());
     assert_eq!(
         error_notice(&mut session).as_deref(),
-        Some("Failed to update test_pattern-gain-map.jxl for this display")
+        Some("Failed to update pattern-gain-map.jxl for this display")
     );
     assert!(session.pending_open.is_none());
     // No retry on the following redraws.
@@ -1189,7 +1279,7 @@ fn a_rejected_swap_install_keeps_the_image_and_waits_for_the_next_display_change
 
     assert_eq!(
         error_notice(&mut session).as_deref(),
-        Some("Failed to update test_pattern-gain-map.jxl for this display")
+        Some("Failed to update pattern-gain-map.jxl for this display")
     );
     assert!(session.has_loaded_image());
     // No retry on the following redraws.
@@ -1207,10 +1297,11 @@ fn a_pending_open_takes_precedence_over_a_swap() {
     let queue_state = Arc::clone(&queue.state);
     let mut session = ImageSession::with_decode_queue(256 * 1024 * 1024, queue);
     show(&mut session, &queue_state, &path, &sdr);
-    assert!(matches!(
-        session.select_path(fixture_path("alpha.jxl"), None),
-        SelectionEffect::Pending
-    ));
+    assert!(
+        session
+            .select_path(fixture_path("jxl/alpha.jxl"), None)
+            .is_none()
+    );
 
     assert!(!sync_queues_swap(
         &mut session,
@@ -1257,10 +1348,11 @@ fn cached_images_of_the_other_rendition_are_dropped_and_decoded_again() {
             .decoded_cache
             .admit_inactive(key.clone(), cached(), &[])
     );
-    assert!(matches!(
-        session.select_path(path.clone(), Some(FolderDirection::Next)),
-        SelectionEffect::Pending
-    ));
+    assert!(
+        session
+            .select_path(path.clone(), Some(FolderDirection::Next))
+            .is_none()
+    );
     assert_eq!(demand_count(&queue_state), 1);
 
     let mut session = ImageSession::with_decode_queue(
