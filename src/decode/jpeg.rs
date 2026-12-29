@@ -7,7 +7,8 @@
 //! truncated file fails, as a truncated JPEG XL or PNG file does.
 //!
 //! A gain map in Ultra HDR or ISO 21496-1 form reconstructs the HDR image
-//! from the SDR primary image, see [`gain_map`].
+//! from an SDR primary image. The ISO form can also reconstruct the SDR image
+//! from an HDR one, see [`gain_map`].
 
 use std::io::{self, BufRead, Seek};
 
@@ -16,7 +17,6 @@ use zune_jpeg::zune_core::colorspace::ColorSpace;
 use zune_jpeg::zune_core::options::DecoderOptions;
 use zune_jpeg::{JpegDecoder, ScanlineReadStatus, ScanlineStatus};
 
-use crate::color::SourceIntensityTarget;
 use crate::metadata::{parse_exif, parse_xmp};
 
 use super::gain_map::BaseImage;
@@ -48,7 +48,6 @@ pub(super) fn decode(input: impl BufRead + Seek, request: &DecodeRequest<'_>) ->
     };
     let exif = info.exif_data.as_deref().map(|bytes| parse_exif(bytes, 0));
     let orientation = Orientation::from_exif(exif.as_ref().and_then(|exif| exif.orientation));
-    // HDR ICC profiles fail here, so JPEGs are SDR.
     let dynamic_range = dynamic_range(&profile)?;
     let mut prepared = SourceHeader {
         width: u32::from(info.width),
@@ -58,7 +57,7 @@ pub(super) fn decode(input: impl BufRead + Seek, request: &DecodeRequest<'_>) ->
         profile: &profile,
         cmyk,
         samples: SampleFormat::Unorm16,
-        calibration: SourceCalibration::new(dynamic_range, SourceIntensityTarget::REFERENCE_WHITE),
+        calibration: SourceCalibration::without_target(dynamic_range),
         clamp_to_nominal_range: true,
         declared_target: None,
     }

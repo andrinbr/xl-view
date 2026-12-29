@@ -19,7 +19,7 @@
 //! A file's signature selects its codec, whatever its extension.
 
 use std::fs::{self, File, Metadata};
-use std::io::{self, BufReader, Read, Seek};
+use std::io::{self, BufRead, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -30,6 +30,7 @@ mod cmyk;
 mod coordinator;
 mod exr;
 mod gain_map;
+mod input;
 mod jpeg;
 mod jxl;
 mod pipeline;
@@ -37,6 +38,7 @@ mod png;
 mod rows;
 mod tiff;
 
+use self::input::Input;
 use crate::metadata::{ExifMetadata, XmpMetadata};
 use crate::units::{mib_to_bytes, usize_from_u32};
 
@@ -544,9 +546,6 @@ pub enum DecodeError {
 
 pub type DecodeResult = Result<Arc<DecodedImage>, DecodeError>;
 
-/// The longest signature that [`ImageFormat::from_signature`] reads.
-const SIGNATURE_BYTES: usize = 8;
-
 /// The codecs, as told apart by the start of a file.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ImageFormat {
@@ -581,17 +580,18 @@ impl ImageFormat {
     }
 
     /// Files and memory both arrive buffered, so every codec has one entry.
+    /// Each clone of the input must have its own position.
     fn decode(
         self,
-        reader: &mut BufReader<impl Read + Seek + Send>,
+        input: impl BufRead + Seek + Send + Clone,
         request: &DecodeRequest<'_>,
     ) -> DecodeResult {
         match self {
-            Self::Jxl => jxl::decode(reader, request),
-            Self::Png => png::decode(reader, request),
-            Self::Jpeg => jpeg::decode(reader, request),
-            Self::Tiff => tiff::decode(reader, request),
-            Self::Exr => exr::decode(reader, request),
+            Self::Jxl => jxl::decode(input, request),
+            Self::Png => png::decode(input, request),
+            Self::Jpeg => jpeg::decode(input, request),
+            Self::Tiff => tiff::decode(input, request),
+            Self::Exr => exr::decode(input, request),
         }
     }
 }
@@ -612,8 +612,7 @@ struct DecodeRequest<'a> {
 /// Returns a typed error for I/O, malformed input, unsupported content, or a
 /// configured resource limit.
 pub fn decode_file(path: &Path, limits: DecodeLimits) -> DecodeResult {
-    let mut reader = BufReader::new(open_file(path)?);
-    decode_reader(&mut reader, path, limits, None, &|| Rendition::Hdr)
+    decode_opened(&open_file(path)?, path, limits, None, &|| Rendition::Hdr)
 }
 
 /// `rendition` is called once, when the decoded base image is ready for its
@@ -630,23 +629,22 @@ pub(super) fn decode_file_for_key(
         source,
     };
     verify_source_identity(key, &file.metadata().map_err(metadata_error)?)?;
-    let mut reader = BufReader::new(file);
-    let decoded = decode_reader(
-        &mut reader,
+    let decoded = decode_opened(
+        &file,
         &key.normalized_path,
         limits,
         maximum_retained_bytes,
         rendition,
     );
-    let after = reader.get_ref().metadata().map_err(metadata_error)?;
+    let after = file.metadata().map_err(metadata_error)?;
     let path_after = fs::metadata(&key.normalized_path).map_err(metadata_error)?;
     verify_source_identity(key, &after)?;
     verify_source_identity(key, &path_after)?;
     decoded
 }
 
-fn decode_reader(
-    reader: &mut BufReader<File>,
+fn decode_opened(
+    file: &File,
     path: &Path,
     limits: DecodeLimits,
     maximum_retained_bytes: Option<u64>,
@@ -656,26 +654,17 @@ fn decode_reader(
         path: path.to_owned(),
         source,
     };
-    // One read may return fewer bytes than a signature has, so read until the
-    // longest signature or the end, then let the codec start over. Stepping
-    // back stays within the buffer, which also works for a pipe, unless the
-    // first read was short.
-    let mut head = Vec::with_capacity(SIGNATURE_BYTES);
-    reader
-        .by_ref()
-        .take(SIGNATURE_BYTES as u64)
-        .read_to_end(&mut head)
-        .map_err(read_error)?;
-    let read = i64::try_from(head.len()).expect("a signature fits i64");
-    reader.seek_relative(-read).map_err(read_error)?;
+    let mut input = Input::new(file).map_err(read_error)?;
+    // The first block holds the whole signature. Nothing is consumed, so the
+    // codec still starts at the beginning.
+    let head = input.fill_buf().map_err(read_error)?;
+    let format = ImageFormat::from_signature(head).ok_or(DecodeError::UnsupportedFormat)?;
     let request = DecodeRequest {
         limits,
         maximum_retained_bytes,
         rendition,
     };
-    ImageFormat::from_signature(&head)
-        .ok_or(DecodeError::UnsupportedFormat)?
-        .decode(reader, &request)
+    format.decode(input, &request)
 }
 
 fn open_file(path: &Path) -> Result<File, DecodeError> {
@@ -728,7 +717,7 @@ pub fn decode_memory_with_rendition(
     };
     ImageFormat::from_signature(bytes)
         .ok_or(DecodeError::UnsupportedFormat)?
-        .decode(&mut BufReader::new(io::Cursor::new(bytes)), &request)
+        .decode(io::Cursor::new(bytes), &request)
 }
 
 #[cfg(test)]

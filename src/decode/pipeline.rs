@@ -372,7 +372,67 @@ pub(super) fn lut_profile(profile: &ColorProfile) -> bool {
 /// the image counts as one without a profile.
 pub(super) fn icc_profile(bytes: Vec<u8>, channels: usize) -> Option<JxlColorProfile> {
     let profile = JxlColorProfile::Icc(bytes);
-    (profile.channels() == channels).then_some(profile)
+    (profile.channels() == channels).then(|| hdr_profile(&profile).unwrap_or(profile))
+}
+
+/// The PQ or HLG encoding that the `cicp` tag of an ICC profile names, `None` for
+/// other profiles. It replaces the profile, whose tables may map HDR to SDR,
+/// which would show the image flat.
+pub(super) fn hdr_profile(profile: &JxlColorProfile) -> Option<JxlColorProfile> {
+    let JxlColorProfile::Icc(icc) = profile else {
+        return None;
+    };
+    // Matrix coefficients of 0 mean RGB samples, and a range of 1 is full range.
+    let [primaries, transfer, 0, 1] = cicp_tag(icc)? else {
+        return None;
+    };
+    let transfer_function = match transfer {
+        16 => JxlTransferFunction::PQ,
+        18 => JxlTransferFunction::HLG,
+        _ => return None,
+    };
+    let (white_point, primaries) = cicp_primaries(primaries)?;
+    Some(JxlColorProfile::Simple(JxlColorEncoding::RgbColorSpace {
+        white_point,
+        primaries,
+        transfer_function,
+        rendering_intent: RenderingIntent::Relative,
+    }))
+}
+
+/// The code points in the `cicp` tag of an RGB ICC profile: primaries, transfer,
+/// matrix coefficients and range. They are read from the bytes, because `moxcms`
+/// rejects some profiles that have this tag, such as the PQ profile of
+/// libultrahdr, and ignores the tag in some profile classes. The header and the
+/// tag are checked as ICC.1:2022 lays them out.
+fn cicp_tag(icc: &[u8]) -> Option<[u8; 4]> {
+    let u32_of = |bytes: &[u8]| {
+        let value = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
+        usize::try_from(value).ok()
+    };
+    // The header starts with the profile size, and holds the data color
+    // space at byte 16 and the profile signature at byte 36.
+    let icc = icc.get(..u32_of(icc)?)?;
+    if icc.get(16..20)? != b"RGB " || icc.get(36..40)? != b"acsp" {
+        return None;
+    }
+    // A tag count follows the 128-byte header, then 12 bytes per tag: its
+    // signature, offset and size.
+    let tags = icc
+        .get(132..)?
+        .get(..u32_of(icc.get(128..)?)?.checked_mul(12)?)?;
+    let tag = tags
+        .as_chunks::<12>()
+        .0
+        .iter()
+        .find(|tag| tag[..4] == *b"cicp")?;
+    // The type signature and four reserved bytes precede the code points.
+    icc.get(u32_of(&tag[4..])?..)?
+        .get(..u32_of(&tag[8..])?)?
+        .strip_prefix(b"cicp")?
+        .get(4..8)?
+        .try_into()
+        .ok()
 }
 
 fn unsupported_range() -> DecodeError {
@@ -389,19 +449,13 @@ pub(super) fn working_profile() -> JxlColorProfile {
 }
 
 pub(super) fn dynamic_range(profile: &JxlColorProfile) -> Result<SourceDynamicRange, DecodeError> {
-    if let JxlColorProfile::Icc(bytes) = profile {
-        let icc = ColorProfile::new_from_slice(bytes).map_err(profile_error)?;
-        if icc.cicp.is_some_and(|cicp| {
-            matches!(
-                cicp.transfer_characteristics,
-                moxcms::TransferCharacteristics::Smpte2084 | moxcms::TransferCharacteristics::Hlg
-            )
-        }) {
-            // Embedded PQ/HLG ICC profiles may contain SDR tone mapping and
-            // placeholder reverse tables. Reject HDR transfers declared by CICP.
-            return Err(profile_error(
-                "embedded PQ/HLG ICC profiles are not supported",
-            ));
+    if let JxlColorProfile::Icc(icc) = profile {
+        ColorProfile::new_from_slice(icc).map_err(profile_error)?;
+        // `hdr_profile` has already replaced the supported PQ (16) and HLG (18)
+        // profiles. The tables of the others may map HDR to SDR, and an error is
+        // better than a flat image.
+        if let Some([_, 16 | 18, ..]) = cicp_tag(icc) {
+            return Err(profile_error("this PQ/HLG ICC profile is not supported"));
         }
     }
     Ok(match profile.transfer_function() {
@@ -826,6 +880,13 @@ impl SourceCalibration {
             xyb: false,
             float_samples: false,
         }
+    }
+
+    /// Integer samples of a format that declares no brightness. HLG decodes for a
+    /// 1,000-nit display. A target above reference white also makes PQ and HLG
+    /// count as HDR. SDR does not use the target.
+    pub(super) fn without_target(dynamic_range: SourceDynamicRange) -> Self {
+        Self::new(dynamic_range, SourceIntensityTarget::FALLBACK)
     }
 
     /// Float samples of a format that declares no brightness. 1.0 shows at

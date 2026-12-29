@@ -74,6 +74,11 @@ where
         self.resident_bytes = self.resident_bytes.saturating_sub(freed);
     }
 
+    fn set_maximum_bytes(&mut self, maximum_bytes: u64) {
+        self.maximum_bytes = maximum_bytes;
+        self.evict_until(maximum_bytes, &[]);
+    }
+
     fn commit_current(&mut self, key: K, value: V, cost: u64) {
         self.insert_or_replace(key.clone(), value, cost);
         self.current_key = Some(key);
@@ -194,6 +199,12 @@ impl DecodedImageCache {
         }
     }
 
+    /// Drops the least recently used images that no longer fit. The current
+    /// one always stays.
+    pub(super) fn set_maximum_bytes(&mut self, maximum_bytes: u64) {
+        self.entries.set_maximum_bytes(maximum_bytes);
+    }
+
     pub(super) fn get(&mut self, key: &ImageKey) -> Option<CachedDecodedImage> {
         self.entries.get(key)
     }
@@ -286,6 +297,23 @@ mod tests {
         cache.commit_current("replacement", 3, 5);
         assert!(!cache.contains(&"current"));
         assert_eq!(cache.get(&"replacement"), Some(3));
+    }
+
+    #[test]
+    fn a_smaller_budget_evicts_the_oldest_entries_but_never_the_current_one() {
+        let mut cache = PinnedLru::new(10);
+        cache.commit_current("current", 1, 4);
+        assert!(cache.admit_inactive("old", 2, 3, &[]));
+        assert!(cache.admit_inactive("recent", 3, 3, &[]));
+
+        cache.set_maximum_bytes(7);
+        assert!(!cache.contains(&"old"));
+        assert!(cache.contains(&"recent"));
+
+        cache.set_maximum_bytes(1);
+        assert!(!cache.contains(&"recent"));
+        assert!(cache.contains(&"current"));
+        assert_eq!(cache.resident_bytes, 4);
     }
 
     #[test]

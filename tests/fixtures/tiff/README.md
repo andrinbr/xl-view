@@ -31,6 +31,7 @@ Review the printed list and the Git diff, then run `cargo test`.
 | Files | Purpose |
 | --- | --- |
 | `pattern-srgb.tif`, `grayscale.tif`, `icc.tif` | Twins of the JPEG XL fixtures: the 16-bit test pattern in LZW strips with a predictor, 3x2 grayscale, and 3x2 RGB with an Adobe RGB profile. |
+| `hdr-p3-pq-icc.tif` | The 16-bit twin of `hdr-p3-pq.jxl`, with PQ named by the CICP tag of its ICC profile. |
 | `alpha.tif`, `alpha-associated.tif` | 3x2 RGB with unassociated and associated alpha. |
 | `gray-alpha.tif` | `grayscale.tif` with an opaque alpha channel, two samples per pixel. |
 | `tiled.tif` | The test pattern as a big-endian BigTIFF in 240x240 tiles, which the right and bottom edges cut. |

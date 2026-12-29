@@ -26,7 +26,8 @@ its own extension and is encoded from the same source. For example,
 - `pattern-srgb`, `pattern-hlg`, `pattern-pq`, `pattern-gain-map`
 - `grayscale`, `alpha`, `alpha-associated`, `orientation-6`
 - `icc`, `metadata`, `animation`, `cmyk`
-- `hdr-p3-pq`, `hdr-srgb-hlg`, `linear-bt2020`, `linear-highlights`
+- `hdr-p3-pq`, `hdr-srgb-hlg`, `hdr-p3-pq-icc`, `linear-bt2020`,
+  `linear-highlights`
 
 Fixtures for codec-specific behavior, such as XYB, hidden frames or the HLG
 headroom of floating-point JPEG XL, stay in that codec's folder only.

@@ -5,10 +5,10 @@
 //! 16-bit integers or 16-bit and 32-bit floats. A file with several images
 //! shows the first one.
 //!
-//! Integer samples are SDR, in sRGB unless an ICC profile describes them.
-//! Float samples are linear sRGB without a profile. They count as linear HDR
-//! with 1.0 at reference white, so the measured peak decides whether the image
-//! makes an HDR claim.
+//! Integer samples are sRGB unless an ICC profile describes them. Float samples
+//! are linear sRGB without a profile. They count as linear HDR with 1.0 at
+//! reference white, so the measured peak decides whether the image makes an HDR
+//! claim. Float samples with a PQ or HLG profile are not supported.
 //!
 //! CMYK images have 8-bit or 16-bit samples and a default profile, see
 //! [`super::cmyk`]. Inks premultiplied by alpha are not supported, and neither
@@ -16,8 +16,7 @@
 //! itself.
 
 use std::error::Error;
-use std::io::{self, BufReader, Read, Seek, SeekFrom};
-use std::sync::Mutex;
+use std::io::{Read, Seek};
 
 use exif::{Context, Rational, SRational, Value};
 use half::f16;
@@ -30,9 +29,8 @@ use tiff::decoder::{
 use tiff::tags::{ByteOrder, Tag, Type, ValueBuffer};
 use tiff::{ColorType, TiffError, TiffResult};
 
-use crate::color::SourceIntensityTarget;
 use crate::metadata::{ExifMetadata, MAX_METADATA_BYTES, XmpMetadata, parse_xmp, read_exif_fields};
-use crate::units::{u64_from_usize, usize_from_u32};
+use crate::units::usize_from_u32;
 
 use super::pipeline::{
     AlphaMode, Prepared, SampleFormat, SourceCalibration, SourceHeader, allocate_vec,
@@ -47,7 +45,11 @@ const YCBCR_COEFFICIENTS: Tag = Tag::Unknown(529);
 const REFERENCE_BLACK_WHITE: Tag = Tag::Unknown(532);
 const JPEG_COMPRESSION: u16 = 7;
 
-pub(super) fn decode(input: impl Read + Seek + Send, request: &DecodeRequest<'_>) -> DecodeResult {
+/// Every worker reads from its own clone of `input`, with its own position.
+pub(super) fn decode(
+    input: impl Read + Seek + Send + Clone,
+    request: &DecodeRequest<'_>,
+) -> DecodeResult {
     let ceiling = request.limits.memory_ceiling_bytes;
     let mut limits = Limits::default();
     // Bounds each tag value. The pixels go to a buffer of this module instead.
@@ -56,14 +58,7 @@ pub(super) fn decode(input: impl Read + Seek + Send, request: &DecodeRequest<'_>
         TiffError::LimitsExceeded => DecodeError::DecoderMemoryLimit { limit: ceiling },
         error => decoder_error(error),
     };
-    let input = Mutex::new(input);
-    let open_decoder = || {
-        let input = SharedInput {
-            input: &input,
-            position: 0,
-        };
-        Decoder::new(BufReader::new(input)).map_err(error)
-    };
+    let open_decoder = || Decoder::new(input.clone()).map_err(error);
     let mut decoder = open_decoder()?.with_limits(limits.clone());
 
     let (color, alpha) = color_channels(&mut decoder, error)?;
@@ -90,7 +85,6 @@ pub(super) fn decode(input: impl Read + Seek + Send, request: &DecodeRequest<'_>
             .expect("sRGB has a linear form"),
         None => srgb_profile(gray),
     };
-    // HDR ICC profiles fail here, so integer samples are SDR.
     let dynamic_range = dynamic_range(&profile)?;
     let exif = exif_metadata(&mut decoder);
     let xmp = xmp_metadata(&mut decoder);
@@ -114,7 +108,7 @@ pub(super) fn decode(input: impl Read + Seek + Send, request: &DecodeRequest<'_>
         calibration: if float {
             SourceCalibration::uncalibrated_linear()
         } else {
-            SourceCalibration::new(dynamic_range, SourceIntensityTarget::REFERENCE_WHITE)
+            SourceCalibration::without_target(dynamic_range)
         },
         clamp_to_nominal_range: !float,
         declared_target: None,
@@ -149,6 +143,7 @@ pub(super) fn decode(input: impl Read + Seek + Send, request: &DecodeRequest<'_>
     read_pixels(&mut workers, chunk_count, color, float, &mut prepared).map_err(error)?;
     // Frees the buffers before the conversion allocates its own.
     drop(workers);
+    drop(input);
 
     let metadata = ImageMetadata {
         color_encoding: color_encoding(&profile),
@@ -317,41 +312,6 @@ fn read_pixels<R: Read + Seek + Send>(
     Ok(())
 }
 
-/// Lets several decoders read one input in turns, each from its own position.
-/// This works for files and memory alike and keeps no copy of the input.
-struct SharedInput<'a, R> {
-    input: &'a Mutex<R>,
-    position: u64,
-}
-
-impl<R: Read + Seek> Read for SharedInput<'_, R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let mut input = self.input.lock().expect("reading does not panic");
-        input.seek(SeekFrom::Start(self.position))?;
-        let count = input.read(buffer)?;
-        self.position += u64_from_usize(count);
-        Ok(count)
-    }
-}
-
-impl<R: Read + Seek> Seek for SharedInput<'_, R> {
-    fn seek(&mut self, target: SeekFrom) -> io::Result<u64> {
-        self.position = match target {
-            SeekFrom::Start(position) => position,
-            // Counts from the position of this decoder, not of the input.
-            SeekFrom::Current(offset) => self
-                .position
-                .checked_add_signed(offset)
-                .ok_or(io::ErrorKind::InvalidInput)?,
-            SeekFrom::End(_) => {
-                let mut input = self.input.lock().expect("reading does not panic");
-                input.seek(target)?
-            }
-        };
-        Ok(self.position)
-    }
-}
-
 /// Brings a row of `samples` samples to the 8-bit or 16-bit samples that the
 /// row writer takes. 16-bit floats are changed in place, and other layouts are
 /// copied to `converted`.
@@ -362,20 +322,23 @@ fn convert_row<'a>(
     samples: usize,
     converted: &'a mut Vec<u8>,
 ) -> &'a [u8] {
-    converted.clear();
     match (color, usize::from(color.bit_depth())) {
         (ColorType::YCbCr(_), _) => {
             let pixels = row.as_chunks().0;
+            converted.clear();
             converted.extend(pixels.iter().copied().flat_map(rgb_from_ycbcr));
         }
         // Rows of packed samples start at the highest bit and end with padding.
         (_, bits @ 1..8) => {
-            let maximum = (1 << bits) - 1;
-            converted.extend((0..samples).map(|sample| {
-                let bit = sample * bits;
-                let code = row[bit / 8] >> (8 - bits - bit % 8) & maximum;
-                code * (u8::MAX / maximum)
-            }));
+            let scale = u8::MAX / ((1 << bits) - 1);
+            // The loop overwrites the previous row, so it is not cleared first.
+            converted.resize(samples, 0);
+            for (values, mut byte) in converted.chunks_mut(8 / bits).zip(row.iter().copied()) {
+                for value in values {
+                    *value = (byte >> (8 - bits)) * scale;
+                    byte <<= bits;
+                }
+            }
         }
         (_, 16) if float => {
             for sample in row.as_chunks_mut().0 {
@@ -385,6 +348,7 @@ fn convert_row<'a>(
         }
         (_, 32) => {
             let samples = row.as_chunks().0.iter().copied().map(f32::from_ne_bytes);
+            converted.clear();
             converted.extend(
                 samples.flat_map(|value| finite_sample(f16::from_f32(value)).to_ne_bytes()),
             );

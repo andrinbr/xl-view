@@ -2,7 +2,7 @@
 # fields such as the version in sync with Cargo.toml.
 name = "xl-view"
 product-name = "XL-View"
-version = "0.8.0"
+version = "0.9.0"
 identifier = "io.github.andrinbr.xl-view"
 description = "A minimalist HDR image viewer optimized for large images"
 authors = ["Andrin Brunner"]
@@ -15,12 +15,14 @@ formats = ["nsis"]
 binaries = [
     { path = "xl-view", main = true },
 ]
+
+# `name` is the Windows ProgID: https://learn.microsoft.com/en-us/windows/win32/shell/fa-progids
 file-associations = [
-    { extensions = ["jxl"], mime-type = "image/jxl", description = "JPEG XL image", name = "JPEG XL image", role = "viewer" },
-    { extensions = ["png"], mime-type = "image/png", description = "PNG image", name = "PNG image", role = "viewer" },
-    { extensions = ["jpg", "jpeg"], mime-type = "image/jpeg", description = "JPEG image", name = "JPEG image", role = "viewer" },
-    { extensions = ["tif", "tiff"], mime-type = "image/tiff", description = "TIFF image", name = "TIFF image", role = "viewer" },
-    { extensions = ["exr"], mime-type = "image/x-exr", description = "OpenEXR image", name = "OpenEXR image", role = "viewer" },
+    { extensions = ["jxl"], mime-type = "image/jxl", description = "JPEG XL image", name = "XLView.JXL", role = "viewer" },
+    { extensions = ["png"], mime-type = "image/png", description = "PNG image", name = "XLView.PNG", role = "viewer" },
+    { extensions = ["jpg", "jpeg"], mime-type = "image/jpeg", description = "JPEG image", name = "XLView.JPEG", role = "viewer" },
+    { extensions = ["tif", "tiff"], mime-type = "image/tiff", description = "TIFF image", name = "XLView.TIFF", role = "viewer" },
+    { extensions = ["exr"], mime-type = "image/x-exr", description = "OpenEXR image", name = "XLView.EXR", role = "viewer" },
 ]
 
 # Keep these resources in sync with build-windows.ps1's portable license list.

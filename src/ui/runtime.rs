@@ -10,10 +10,10 @@ use winit::cursor::CursorIcon;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
 
-use super::Notice;
 use super::input::EguiInput;
 use super::theme;
 use super::view::{self, Action, Screen, Toast};
+use super::{Notice, Progress};
 use crate::gpu::{BlurPanel, UiFrame};
 
 /// Animations run passes at most this often. Redraws follow the display.
@@ -106,7 +106,12 @@ impl UiRuntime {
     }
 
     /// Runs one egui pass over `screen`.
-    pub fn run(&mut self, size: PhysicalSize<u32>, screen: &Screen<'_>) -> UiPass {
+    pub fn run(
+        &mut self,
+        size: PhysicalSize<u32>,
+        screen: &Screen<'_>,
+        progress: Option<&Progress>,
+    ) -> UiPass {
         self.pass_requested = false;
         let toast = self.notice.as_ref().map(|(notice, shown)| Toast {
             notice,
@@ -117,7 +122,7 @@ impl UiRuntime {
             // egui may run the pass again to fix the layout. Only the first
             // run gets the input, so a click there must not get lost. The
             // panels come from the last run, which is the one shown.
-            let pass = view::show(ui.ctx(), screen, toast.as_ref());
+            let pass = view::show(ui.ctx(), screen, toast.as_ref(), progress);
             view_output.actions.extend(pass.actions);
             view_output.panels = pass.panels;
         });
@@ -248,9 +253,9 @@ mod tests {
             let mut ui = UiRuntime::new(1.0);
             let screen = screen_sections.as_deref().map_or(Screen::Welcome, image);
             assert!(ui.is_due(Instant::now()));
-            assert!(drew(ui.run(SIZE, &screen)));
+            assert!(drew(ui.run(SIZE, &screen, None)));
             // Nothing changed, so nothing is drawn and no pass is scheduled.
-            assert!(!drew(ui.run(SIZE, &screen)));
+            assert!(!drew(ui.run(SIZE, &screen, None)));
             assert_eq!(ui.deadline(), None);
             assert!(!ui.is_due(Instant::now()));
         }
@@ -269,9 +274,9 @@ mod tests {
         });
         let mut ui = UiRuntime::new(1.0);
         for screen in [&open, &closed, &open] {
-            assert!(drew(ui.run(SIZE, screen)));
+            assert!(drew(ui.run(SIZE, screen, None)));
             // Nothing is left to show in a later pass.
-            assert!(!drew(ui.run(SIZE, screen)));
+            assert!(!drew(ui.run(SIZE, screen, None)));
         }
     }
 
@@ -280,20 +285,20 @@ mod tests {
         let sections = sections();
         let screen = image(&sections);
         let mut ui = UiRuntime::new(1.0);
-        drew(ui.run(SIZE, &screen));
+        drew(ui.run(SIZE, &screen, None));
 
         assert!(!ui.on_window_event(&pointer_moved(300.0, 300.0)));
         assert!(ui.is_due(Instant::now()));
-        assert!(drew(ui.run(SIZE, &screen)));
+        assert!(drew(ui.run(SIZE, &screen, None)));
         // Let the toolbar's fade-in finish.
         while ui
             .deadline()
             .is_some_and(|at| at <= Instant::now() + Duration::from_millis(500))
         {
-            drew(ui.run(SIZE, &screen));
+            drew(ui.run(SIZE, &screen, None));
         }
         ui.on_window_event(&pointer_moved(310.0, 300.0));
-        assert!(!drew(ui.run(SIZE, &screen)));
+        assert!(!drew(ui.run(SIZE, &screen, None)));
         // The toolbar will hide later, without input.
         assert!(ui.deadline().is_some());
         assert!(!ui.pointer_over_ui());
@@ -302,10 +307,10 @@ mod tests {
     #[test]
     fn a_notice_shows_until_its_time_is_up() {
         let mut ui = UiRuntime::new(1.0);
-        drew(ui.run(SIZE, &Screen::Welcome));
+        drew(ui.run(SIZE, &Screen::Welcome, None));
         ui.show_notice(Notice::info("No next image in this folder"));
         assert!(ui.is_due(Instant::now()));
-        let pass = ui.run(SIZE, &Screen::Welcome);
+        let pass = ui.run(SIZE, &Screen::Welcome, None);
         assert_eq!(pass.panels.len(), 1);
         drew(pass);
         // The fade in runs more passes.
@@ -315,7 +320,7 @@ mod tests {
         *shown = shown.checked_sub(Duration::from_secs(10)).unwrap();
         // egui runs one more pass after a pass that asked for a repaint.
         for _ in 0..2 {
-            let pass = ui.run(SIZE, &Screen::Welcome);
+            let pass = ui.run(SIZE, &Screen::Welcome, None);
             assert_eq!(pass.panels, []);
             drew(pass);
         }
@@ -323,11 +328,39 @@ mod tests {
     }
 
     #[test]
+    fn progress_appears_after_a_delay_and_resumes_after_a_notice() {
+        let mut ui = UiRuntime::new(1.0);
+        // The panels, and whether another pass is scheduled.
+        let run = |ui: &mut UiRuntime, seconds: Option<u64>| {
+            let progress = seconds.map(|seconds| Progress {
+                text: "Still opening image.jxl…".to_owned(),
+                age: Duration::from_secs(seconds),
+            });
+            // egui runs one more pass after a pass that asked for a repaint.
+            drew(ui.run(SIZE, &Screen::Welcome, progress.as_ref()));
+            let pass = ui.run(SIZE, &Screen::Welcome, progress.as_ref());
+            let panels = pass.panels.len();
+            drew(pass);
+            (panels, ui.deadline().is_some())
+        };
+        assert_eq!(run(&mut ui, Some(2)), (0, true));
+        // Done before the toast was due.
+        assert_eq!(run(&mut ui, None), (0, false));
+        assert_eq!(run(&mut ui, Some(6)), (1, false));
+        ui.show_notice(Notice::info("Toolbar pinned"));
+        assert_eq!(run(&mut ui, Some(6)), (1, true));
+        let (_, shown) = ui.notice.as_mut().unwrap();
+        *shown = shown.checked_sub(Duration::from_secs(10)).unwrap();
+        assert_eq!(run(&mut ui, Some(6)), (1, false));
+        assert_eq!(run(&mut ui, None), (0, false));
+    }
+
+    #[test]
     fn the_sidebar_takes_the_wheel_and_clicks_over_it() {
         let sections = sections();
         let screen = image(&sections);
         let mut ui = UiRuntime::new(2.0);
-        drew(ui.run(SIZE, &screen));
+        drew(ui.run(SIZE, &screen, None));
         // In physical pixels at scale 2: the sidebar covers the right edge.
         ui.on_window_event(&pointer_moved(1150.0, 400.0));
         assert!(ui.pointer_over_ui());

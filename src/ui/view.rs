@@ -14,7 +14,7 @@ use xl_view::decode::{HISTOGRAM_BINS_PER_STOP, HISTOGRAM_REFERENCE_WHITE_BIN, Hi
 
 use super::theme::icons::bold as icons;
 use super::theme::{self, BadgeStyle};
-use super::{InfoRow, InfoSection, InfoSectionKind, Notice, NoticeLevel};
+use super::{InfoRow, InfoSection, InfoSectionKind, Notice, NoticeLevel, Progress};
 use crate::APPLICATION_NAME;
 use crate::app_icon;
 use crate::cli::{BackgroundMode, ToolbarMode};
@@ -46,6 +46,8 @@ const TOAST_GAP: f32 = 8.0;
 /// How long a toast shows, with its fades.
 const INFO_TOAST_TIME: Duration = Duration::from_secs(2);
 const ERROR_TOAST_TIME: Duration = Duration::from_secs(6);
+/// Progress shows only after this long, when it starts to look stuck.
+const PROGRESS_DELAY: Duration = Duration::from_secs(3);
 /// How long the toolbar and a toast take to fade in, and again to fade out.
 const FADE: Duration = Duration::from_millis(250);
 /// How far the frosted panels blur the image behind them, in points.
@@ -134,7 +136,12 @@ pub struct ViewOutput {
     pub panels: Vec<Panel>,
 }
 
-pub fn show(ctx: &Context, screen: &Screen<'_>, toast: Option<&Toast<'_>>) -> ViewOutput {
+pub fn show(
+    ctx: &Context,
+    screen: &Screen<'_>,
+    toast: Option<&Toast<'_>>,
+    progress: Option<&Progress>,
+) -> ViewOutput {
     let mut out = ViewOutput::default();
     let mut info_visible = false;
     match screen {
@@ -151,9 +158,10 @@ pub fn show(ctx: &Context, screen: &Screen<'_>, toast: Option<&Toast<'_>>) -> Vi
     }
     // On every screen, so an image that fails to open before any other is
     // shown still reports it.
-    if let Some(toast) = toast {
-        out.panels.extend(show_toast(ctx, toast, info_visible));
-    }
+    let panel = toast
+        .and_then(|toast| show_notice(ctx, toast, info_visible))
+        .or_else(|| show_progress(ctx, progress?, toast, info_visible));
+    out.panels.extend(panel);
     out
 }
 
@@ -677,7 +685,7 @@ fn position_width(ui: &Ui, position: Option<(usize, usize)>) -> f32 {
 /// A notice above the toolbar, in the same place whether the toolbar shows
 /// or not. It fades in, holds and fades out. Clicks pass through it to the
 /// image.
-fn show_toast(ctx: &Context, toast: &Toast<'_>, info_visible: bool) -> Option<Panel> {
+fn show_notice(ctx: &Context, toast: &Toast<'_>, info_visible: bool) -> Option<Panel> {
     let time = toast_time(toast.notice.level);
     if toast.age >= time {
         return None;
@@ -691,6 +699,43 @@ fn show_toast(ctx: &Context, toast: &Toast<'_>, info_visible: bool) -> Option<Pa
         ctx.request_repaint_after(fade_out.saturating_sub(toast.age));
     }
     let opacity = toast_opacity(toast.age, time);
+    let is_error = toast.notice.level == NoticeLevel::Error;
+    let text = &toast.notice.text;
+    Some(draw_toast(ctx, text, is_error, opacity, info_visible))
+}
+
+/// An ongoing operation, after a delay and once `toast` has expired. It fades
+/// in and stays until completion.
+fn show_progress(
+    ctx: &Context,
+    progress: &Progress,
+    toast: Option<&Toast<'_>>,
+    info_visible: bool,
+) -> Option<Panel> {
+    let Some(mut age) = progress.age.checked_sub(PROGRESS_DELAY) else {
+        ctx.request_repaint_after(PROGRESS_DELAY.saturating_sub(progress.age));
+        return None;
+    };
+    // After a toast it fades in again, because it was not visible until then.
+    if let Some(toast) = toast {
+        let since_expiry = toast.age.saturating_sub(toast_time(toast.notice.level));
+        age = age.min(since_expiry);
+    }
+    if age < FADE {
+        ctx.request_repaint();
+    }
+    let opacity = (age.as_secs_f32() / FADE.as_secs_f32()).min(1.0);
+    let text = &progress.text;
+    Some(draw_toast(ctx, text, false, opacity, info_visible))
+}
+
+fn draw_toast(
+    ctx: &Context,
+    text: &str,
+    is_error: bool,
+    opacity: f32,
+    info_visible: bool,
+) -> Panel {
     let span = toolbar_span(ctx, info_visible);
     let window = ctx.content_rect();
     // Beside the sidebar of a narrow window, the toolbar's room is too
@@ -724,22 +769,19 @@ fn show_toast(ctx: &Context, toast: &Toast<'_>, info_visible: bool) -> Option<Pa
                 // As wide as the text, up to `width`. Longer text wraps.
                 ui.set_max_width((width - frame.total_margin().sum().x).max(0.0));
                 ui.horizontal_top(|ui| {
-                    if toast.notice.level == NoticeLevel::Error {
+                    if is_error {
                         theme::badge(ui, "Error", BadgeStyle::Warning);
                     }
-                    ui.add(
-                        Label::new(RichText::new(&toast.notice.text).color(theme::TEXT_VALUE))
-                            .wrap(),
-                    );
+                    ui.add(Label::new(RichText::new(text).color(theme::TEXT_VALUE)).wrap());
                 });
             });
         });
     redo_pass_if_resized(ctx, &area.response);
-    Some(Panel {
+    Panel {
         rect: area.response.rect,
         corner_radius: theme::PANEL_CORNER_RADIUS,
         opacity,
-    })
+    }
 }
 
 /// How long a toast shows, with its fades. An error stays longer than
@@ -874,7 +916,7 @@ mod tests {
             ..RawInput::default()
         };
         let mut out = ViewOutput::default();
-        let mut output = ctx.run_ui(input, |ui| out = show(ui.ctx(), screen, toast));
+        let mut output = ctx.run_ui(input, |ui| out = show(ui.ctx(), screen, toast, None));
         output.textures_delta.clear();
         out
     }
@@ -1113,6 +1155,25 @@ mod tests {
         };
         assert!(!shown(&Notice::info("No next image in this folder")));
         assert!(shown(&Notice::error("Failed to open image.jxl")));
+    }
+
+    #[test]
+    fn progress_fades_in_again_after_a_toast() {
+        let ctx = context();
+        let progress = Progress {
+            text: "Still opening image.jxl…".to_owned(),
+            age: 2 * PROGRESS_DELAY,
+        };
+        let toast = Toast {
+            notice: &Notice::info("Toolbar pinned"),
+            age: INFO_TOAST_TIME + FADE / 2,
+        };
+        let mut panel = None;
+        let mut output = ctx.run_ui(RawInput::default(), |ui| {
+            panel = show_progress(ui.ctx(), &progress, Some(&toast), false);
+        });
+        output.textures_delta.clear();
+        assert!((panel.unwrap().opacity - 0.5).abs() < 0.01);
     }
 
     #[test]

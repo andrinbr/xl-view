@@ -312,6 +312,12 @@ cjxl "$sources/hdr.pfm" "$fixtures/hdr-srgb-hlg.jxl" \
 cjxl "$sources/hdr.pfm" "$fixtures/hdr-p3-pq.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 \
     --intensity_target=1000 -x color_space=RGB_D65_DCI_Rel_PeQ --quiet
+# The same samples, but only an ICC profile names PQ. djxl writes that profile.
+djxl "$fixtures/hdr-p3-pq.jxl" "$work/hdr-p3-pq.png" \
+    --icc_out="$work/hdr-p3-pq.icc" --num_threads=1 --quiet
+cjxl "$sources/hdr.pfm" "$fixtures/hdr-p3-pq-icc.jxl" \
+    --distance=0 --modular=1 --effort=3 --num_threads=1 \
+    --intensity_target=1000 -x icc_pathname="$work/hdr-p3-pq.icc" --quiet
 cjxl "$sources/hlg-extended.pfm" "$fixtures/hlg-extended.jxl" \
     --distance=0 --modular=1 --effort=3 --num_threads=1 \
     --intensity_target=1000 -x color_space=Rec2100HLG --quiet

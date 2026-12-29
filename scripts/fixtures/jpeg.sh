@@ -40,14 +40,16 @@ to_jpeg() {
     magick "$1" -quality 100 -sampling-factor 4:4:4 "$2"
 }
 
-# Twins of JPEG XL fixtures: the test pattern, 3x2 grayscale, and 3x2 RGB with
-# an Adobe RGB profile, which ImageMagick copies from the PNG's iCCP.
-for name in pattern-srgb grayscale icc
+# Twins of JPEG XL fixtures: the test pattern, 3x2 grayscale, 3x2 RGB with an
+# Adobe RGB profile, and 3x1 HLG with sRGB primaries. ImageMagick copies the ICC
+# profile from the PNG's iCCP. JPEG has no other way to name HLG.
+for name in pattern-srgb grayscale icc hdr-srgb-hlg
 do
     djxl "$jxl_fixtures/$name.jxl" "$work/$name.png" --num_threads=1 --quiet
 done
 to_jpeg "$work/pattern-srgb.png" "$fixtures/pattern-srgb.jpg"
 to_jpeg "$work/icc.png" "$fixtures/icc.jpg"
+to_jpeg "$work/hdr-srgb-hlg.png" "$fixtures/hdr-srgb-hlg-icc.jpg"
 magick "$work/grayscale.png" -type Grayscale -quality 100 "$fixtures/grayscale.jpg"
 magick "$work/pattern-srgb.png" -interlace JPEG -quality 100 \
     -sampling-factor 4:4:4 "$fixtures/progressive.jpg"

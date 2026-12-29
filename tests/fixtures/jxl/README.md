@@ -51,6 +51,7 @@ Review the generated metadata and Git diff, then run `cargo test`.
 | `cmyk.jxl` | 3x2 CMYK with the default profile under another name. Black is an extra channel. |
 | `metadata.jxl` | Common EXIF tags with a location, and an XMP Rating of 4 in one file. |
 | `hdr-srgb-hlg.jxl`, `hdr-p3-pq.jxl` | Floating-point HLG with sRGB primaries and PQ with P3 primaries, requiring gamut conversion after inverse transfer. Their content peaks lie far below (HLG) or above (PQ) the 1,000-nit target. |
+| `hdr-p3-pq-icc.jxl` | The samples of `hdr-p3-pq.jxl`, with PQ named only by the CICP tag of an ICC profile. |
 | `hlg-extended.jxl` | 109% HLG headroom. |
 | `hdr-p3-pq-xyb.jxl`, `gray-d50-{pq,hlg}-xyb.jxl` | HDR XYB VarDCT, including non-D65 grayscale whose actual output is already display-linear. |
 | `exif-common.raw`, `xmp-rating-3.br` | EXIF box payload and compressed XMP payload used to construct finite, EOF-sized, and truncated metadata boxes in tests. |

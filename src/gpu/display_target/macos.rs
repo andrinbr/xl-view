@@ -10,6 +10,7 @@ use crate::gpu::DisplayChangeNotifier;
 
 pub(in crate::gpu) struct DisplayTargetProvider {
     // Process-lifetime registration: NotificationCenter retains block observers until removed.
+    // After its window has closed, an observer sends at most one more event, which is ignored.
     _observer_token: Retained<ProtocolObject<dyn NSObjectProtocol>>,
 }
 

@@ -1,5 +1,6 @@
-//! Winit application coordinator for window, input, file-transfer, event, and
-//! GPU lifecycle. Image selection and decode/cache/prefetch state live in
+//! [`Application`] owns the open windows and passes events on to them. Each
+//! [`Viewer`] is one window and coordinates its input, file transfers, events,
+//! and GPU lifecycle. Image selection and decode/cache/prefetch state live in
 //! [`session::ImageSession`].
 
 #[cfg(target_os = "linux")]
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
 use winit::cursor::CursorIcon;
 use winit::data_transfer::{DataTransferId, TypeHint, TypedData};
-use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
     ButtonSource, ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
 };
@@ -22,6 +23,8 @@ use winit::event_loop::{
 };
 use winit::keyboard::ModifiersState;
 use winit::monitor::Fullscreen;
+#[cfg(target_os = "macos")]
+use winit::platform::macos::ActiveEventLoopExtMacOS;
 #[cfg(target_os = "linux")]
 use winit::platform::{
     startup_notify::{self, EventLoopExtStartupNotify},
@@ -44,7 +47,7 @@ use crate::ui::{Notice, UiRuntime};
 use xl_view::color::HDR_REFERENCE_WHITE_NITS;
 use xl_view::decode::{DecodeCompletion, DecodeCoordinator, DecodeLimits, ImageKey};
 use xl_view::memory::total_system_memory_bytes;
-use xl_view::units::{BYTES_PER_MIB, mib_to_bytes, milliseconds};
+use xl_view::units::{BYTES_PER_MIB, mib_to_bytes, milliseconds, u64_from_usize};
 
 mod decoded_cache;
 mod files;
@@ -69,6 +72,13 @@ const HDR_SHOWN_IN_SDR: &str = "HDR image shown in standard range";
 #[cfg(target_os = "linux")]
 const WAYLAND_MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const INITIAL_WINDOW_SIZE: LogicalSize<f64> = LogicalSize::new(1024.0, 682.0);
+/// How far a new window is placed from the one before, in logical pixels.
+const WINDOW_CASCADE_OFFSET: f64 = 28.0;
+/// Finder can open this many files at once. More would flood the screen and
+/// memory.
+#[cfg(target_os = "macos")]
+const MAX_FILES_PER_OPEN: usize = 10;
+const NEW_WINDOW_FAILURE: &str = "Failed to create a new window";
 const KEYBOARD_ZOOM_IN_FACTOR: f64 = 1.25;
 const KEYBOARD_ZOOM_OUT_FACTOR: f64 = 0.8;
 const KEYBOARD_PAN_STEP_PIXELS: f64 = 64.0;
@@ -88,7 +98,17 @@ enum StartupDiagnosticsState {
     Finished,
 }
 
-struct Application {
+/// What a viewer cannot do itself and asks [`Application`] for.
+#[derive(Debug)]
+enum WindowRequest {
+    New,
+    Close,
+    /// The window cannot recover from this error.
+    Fail(RuntimeError),
+}
+
+/// One window with its own image, view, GPU state and UI.
+struct Viewer {
     /// The cursor last set on the window.
     applied_cursor: Option<CursorIcon>,
     cursor_hide_deadline: Option<Instant>,
@@ -96,7 +116,6 @@ struct Application {
     cursor_visibility: CursorVisibility,
     display_change_pending: Arc<AtomicBool>,
     startup_diagnostics: StartupDiagnosticsState,
-    fatal_error: Option<RuntimeError>,
     event_receiver: Receiver<UserEvent>,
     event_sender: UserEventSender,
     file_picker_state: FilePickerState,
@@ -123,6 +142,7 @@ struct Application {
     /// egui's cursor while the pointer is over the UI.
     ui_cursor: Option<CursorIcon>,
     window: Option<Arc<dyn Window>>,
+    window_request: Option<WindowRequest>,
 }
 
 #[derive(Clone)]
@@ -132,6 +152,7 @@ struct UserEventSender {
 }
 
 impl UserEventSender {
+    /// Does nothing once the viewer is closed, as nobody needs the result then.
     fn send(&self, event: UserEvent) {
         if self.sender.send(event).is_ok() {
             self.proxy.wake_up();
@@ -174,11 +195,78 @@ impl PendingDrop {
     }
 }
 
-impl Application {
-    /// Records a fatal runtime error and asks the event loop to exit.
-    fn fail(&mut self, event_loop: &dyn ActiveEventLoop, error: RuntimeError) {
-        self.fatal_error = Some(error);
-        event_loop.exit();
+impl Viewer {
+    fn new(
+        cli: &Cli,
+        decode_limits: DecodeLimits,
+        decoded_cache_bytes: u64,
+        proxy: EventLoopProxy,
+    ) -> Result<Self, RuntimeError> {
+        let (sender, event_receiver) = mpsc::channel();
+        let event_sender = UserEventSender { sender, proxy };
+        let decode_event_sender = event_sender.clone();
+        let decode_coordinator = DecodeCoordinator::spawn(decode_limits, move |completion| {
+            decode_event_sender.send(UserEvent::DecodeComplete(Box::new(completion)));
+        })
+        .map_err(RuntimeError::DecodeCoordinator)?;
+        Ok(Self {
+            applied_cursor: None,
+            cursor_hide_deadline: None,
+            cursor_position: None,
+            cursor_visibility: CursorVisibility::Visible,
+            display_change_pending: Arc::new(AtomicBool::new(false)),
+            startup_diagnostics: if cli.diagnostics {
+                StartupDiagnosticsState::Pending
+            } else {
+                StartupDiagnosticsState::Finished
+            },
+            event_receiver,
+            event_sender,
+            file_picker_state: FilePickerState::Closed,
+            folder_position: None,
+            navigation_position: None,
+            fullscreen: FullscreenState::Windowed,
+            gpu: None,
+            gpu_options: gpu::GpuOptions {
+                output_mode: cli.output,
+                background: cli.background,
+                diagnostics: cli.diagnostics,
+                memory_limit_bytes: mib_to_bytes(cli.gpu_memory),
+            },
+            info_visible: false,
+            is_dragging: false,
+            last_drag_position: None,
+            modifiers: ModifiersState::empty(),
+            pending_drop: None,
+            pinch_fit_block: None,
+            primary_click: PrimaryClickTracker::default(),
+            // No surface exists yet, so gain map images start as their SDR image
+            // unless the output is forced to PQ.
+            session: ImageSession::new(
+                decoded_cache_bytes,
+                decode_coordinator,
+                gpu::gain_map_rendition(cli.output, false),
+            ),
+            title_hdr_surface: None,
+            toolbar: cli.toolbar,
+            ui: None,
+            ui_cursor: None,
+            window: None,
+            window_request: None,
+        })
+    }
+
+    /// Gives up on this window after an error it cannot recover from.
+    fn fail(&mut self, error: RuntimeError) {
+        self.set_window_request(WindowRequest::Fail(error));
+    }
+
+    /// Asks [`Application`] for `request`. A window that is about to close
+    /// takes no other request.
+    fn set_window_request(&mut self, request: WindowRequest) {
+        if matches!(self.window_request, None | Some(WindowRequest::New)) {
+            self.window_request = Some(request);
+        }
     }
 
     fn select_path(&mut self, path: PathBuf, direction: Option<FolderDirection>) {
@@ -186,6 +274,7 @@ impl Application {
             self.install_image(install);
         } else {
             self.update_window_title();
+            self.request_ui_pass();
         }
     }
 
@@ -572,10 +661,11 @@ impl Application {
             None if self.gpu_options.diagnostics => Screen::Blank,
             None => Screen::Welcome,
         };
+        let progress = self.session.progress();
         let Some(ui) = self.ui.as_mut() else {
             return false;
         };
-        let pass = ui.run(size, &screen);
+        let pass = ui.run(size, &screen, progress.as_ref());
         let changed = self
             .gpu
             .as_mut()
@@ -682,24 +772,10 @@ impl Application {
         }
     }
 
-    fn handle_user_event(&mut self, event_loop: &dyn ActiveEventLoop, event: UserEvent) {
+    fn handle_user_event(&mut self, event: UserEvent) {
         match event {
             UserEvent::DecodeComplete(completion) => self.handle_decode_completion(*completion),
             UserEvent::FilePickerComplete(result) => self.handle_file_picker_result(result),
-            #[cfg(target_os = "macos")]
-            UserEvent::OpenFiles(paths) => {
-                tracing::info!(
-                    path_count = paths.len(),
-                    "received macOS open-document event"
-                );
-                if let Some(path) = first_image_path(&paths) {
-                    self.select_path(path, None);
-                } else {
-                    self.session.notify(Notice::error(
-                        "Failed to open the files: no supported image",
-                    ));
-                }
-            }
             UserEvent::FolderNavigationComplete {
                 generation,
                 direction,
@@ -730,12 +806,11 @@ impl Application {
                 .session
                 .handle_neighbor_paths(generation, &anchor_key, result),
             UserEvent::GpuFailure(failure) => {
-                self.fail(event_loop, failure.into());
+                self.fail(failure.into());
             }
             UserEvent::DisplayChanged => {
                 self.display_change_pending.store(false, Ordering::Relaxed);
                 self.refresh_display_state(
-                    event_loop,
                     "display parameters changed",
                     gpu::SurfaceCapabilities::Unchanged,
                     RuntimeError::DisplayChange,
@@ -748,7 +823,7 @@ impl Application {
                 if let Some(gpu) = self.gpu.as_mut()
                     && let Err(error) = gpu.process_background_work()
                 {
-                    self.fail(event_loop, RuntimeError::GpuBackgroundWork(error));
+                    self.fail(RuntimeError::GpuBackgroundWork(error));
                     return;
                 }
                 self.request_redraw();
@@ -777,12 +852,13 @@ impl Application {
         })
     }
 
-    fn handle_keyboard_action(&mut self, event_loop: &dyn ActiveEventLoop, action: KeyboardAction) {
+    fn handle_keyboard_action(&mut self, action: KeyboardAction) {
         let zoom_anchor = self.zoom_anchor();
         let scale_factor = self.scale_factor();
         match (action, self.gpu.as_mut()) {
-            (KeyboardAction::Quit, _) => {
-                event_loop.exit();
+            (KeyboardAction::NewWindow, _) => self.set_window_request(WindowRequest::New),
+            (KeyboardAction::CloseWindow, _) => {
+                self.set_window_request(WindowRequest::Close);
                 return;
             }
             (KeyboardAction::Open, _) => self.open_file_picker(),
@@ -831,16 +907,11 @@ impl Application {
         self.request_ui_pass();
     }
 
-    fn handle_surface_resized(
-        &mut self,
-        event_loop: &dyn ActiveEventLoop,
-        size: PhysicalSize<u32>,
-        scale_factor: f64,
-    ) {
+    fn handle_surface_resized(&mut self, size: PhysicalSize<u32>, scale_factor: f64) {
         if let Some(gpu) = self.gpu.as_mut()
             && let Err(error) = gpu.resize(size, scale_factor)
         {
-            self.fail(event_loop, RuntimeError::SurfaceResize(error));
+            self.fail(RuntimeError::SurfaceResize(error));
             return;
         }
         self.sync_to_surface();
@@ -848,20 +919,19 @@ impl Application {
         self.request_redraw();
     }
 
-    fn handle_scale_factor_changed(&mut self, event_loop: &dyn ActiveEventLoop, scale_factor: f64) {
+    fn handle_scale_factor_changed(&mut self, scale_factor: f64) {
         if let Some(ui) = self.ui.as_mut() {
             ui.set_scale_factor(scale_factor);
         }
         if let Some(window) = self.window.as_ref() {
             let size = window.surface_size();
-            self.handle_surface_resized(event_loop, size, scale_factor);
+            self.handle_surface_resized(size, scale_factor);
         }
     }
 
     /// Returns `false` after a refresh failure has been recorded as fatal.
     fn refresh_display_state(
         &mut self,
-        event_loop: &dyn ActiveEventLoop,
         reason: &str,
         capabilities: gpu::SurfaceCapabilities,
         error_context: fn(gpu::GpuOperationError) -> RuntimeError,
@@ -872,7 +942,7 @@ impl Application {
         let refresh = match gpu.refresh_surface_selection(reason, capabilities) {
             Ok(refresh) => refresh,
             Err(error) => {
-                self.fail(event_loop, error_context(error));
+                self.fail(error_context(error));
                 return false;
             }
         };
@@ -884,9 +954,8 @@ impl Application {
         true
     }
 
-    fn handle_window_moved(&mut self, event_loop: &dyn ActiveEventLoop) {
+    fn handle_window_moved(&mut self) {
         if !self.refresh_display_state(
-            event_loop,
             "window moved to another output",
             gpu::SurfaceCapabilities::MayHaveChanged,
             RuntimeError::DisplayMove,
@@ -901,13 +970,12 @@ impl Application {
         }
     }
 
-    fn handle_focus_changed(&mut self, event_loop: &dyn ActiveEventLoop, focused: bool) {
+    fn handle_focus_changed(&mut self, focused: bool) {
         if !focused {
             self.handle_pointer_departure();
             return;
         }
         if !self.refresh_display_state(
-            event_loop,
             "window regained focus",
             gpu::SurfaceCapabilities::MayHaveChanged,
             RuntimeError::DisplayFocus,
@@ -1096,16 +1164,16 @@ impl Application {
         }
     }
 
-    fn handle_keyboard_input(&mut self, event_loop: &dyn ActiveEventLoop, event: &KeyEvent) {
+    fn handle_keyboard_input(&mut self, event: &KeyEvent) {
         if event.state != ElementState::Pressed || event.repeat {
             return;
         }
         if let Some(action) = keyboard_action(event.physical_key, self.modifiers, self.fullscreen) {
-            self.handle_keyboard_action(event_loop, action);
+            self.handle_keyboard_action(action);
         }
     }
 
-    fn handle_redraw(&mut self, event_loop: &dyn ActiveEventLoop) {
+    fn handle_redraw(&mut self) {
         // Present the current UI, also where a live resize redraws without
         // returning to the event loop's idle point. This frame shows it, so
         // no other redraw is needed.
@@ -1123,7 +1191,7 @@ impl Application {
         let display_refresh = match render_result {
             Err(error) => {
                 self.session.cancel_pending_presentation();
-                self.fail(event_loop, RuntimeError::Render(error));
+                self.fail(RuntimeError::Render(error));
                 None
             }
             Ok(outcome) => {
@@ -1214,8 +1282,6 @@ fn next_wake_deadline(
 enum UserEvent {
     DecodeComplete(Box<DecodeCompletion>),
     FilePickerComplete(FilePickerResult),
-    #[cfg(target_os = "macos")]
-    OpenFiles(Vec<PathBuf>),
     FolderNavigationComplete {
         generation: u64,
         direction: FolderDirection,
@@ -1236,16 +1302,21 @@ enum UserEvent {
     GpuWorkReady,
 }
 
-impl ApplicationHandler for Application {
-    fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
-        if self.window.is_some() {
-            return;
-        }
-
-        let attributes = WindowAttributes::default()
+impl Viewer {
+    /// Creates the window and its GPU state. Without a `position`, the system
+    /// places the window.
+    fn create_window(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        position: Option<LogicalPosition<f64>>,
+    ) {
+        let mut attributes = WindowAttributes::default()
             .with_title(APPLICATION_NAME)
             .with_window_icon(Some(app_icon::window_icon()))
             .with_surface_size(INITIAL_WINDOW_SIZE);
+        if let Some(position) = position {
+            attributes = attributes.with_position(position);
+        }
         #[cfg(target_os = "linux")]
         let attributes = {
             let mut wayland_attributes =
@@ -1259,7 +1330,7 @@ impl ApplicationHandler for Application {
         let window = match event_loop.create_window(attributes) {
             Ok(window) => Arc::<dyn Window>::from(window),
             Err(error) => {
-                self.fail(event_loop, RuntimeError::WindowCreation(error));
+                self.fail(RuntimeError::WindowCreation(error));
                 return;
             }
         };
@@ -1295,7 +1366,7 @@ impl ApplicationHandler for Application {
                     && let Err(error) = gpu.set_image(&image, false)
                 {
                     self.session.cancel_pending_presentation();
-                    self.fail(event_loop, RuntimeError::ImageInstall(error));
+                    self.fail(RuntimeError::ImageInstall(error));
                     return;
                 }
                 window.request_redraw();
@@ -1311,31 +1382,61 @@ impl ApplicationHandler for Application {
                 self.sync_image_rendition();
             }
             Err(error) => {
-                self.fail(event_loop, RuntimeError::GpuInitialization(error));
+                self.fail(RuntimeError::GpuInitialization(error));
             }
         }
     }
 
-    fn proxy_wake_up(&mut self, event_loop: &dyn ActiveEventLoop) {
-        while let Ok(event) = self.event_receiver.try_recv() {
-            self.handle_user_event(event_loop, event);
+    /// Where the next window goes, so that it does not cover this one exactly.
+    /// Only macOS needs this. Other systems spread new windows themselves.
+    fn next_window_position(&self) -> Option<LogicalPosition<f64>> {
+        if !cfg!(target_os = "macos") {
+            return None;
         }
+        let window = self.window.as_ref()?;
+        let scale_factor = window.scale_factor();
+        let frame = window
+            .outer_position()
+            .ok()?
+            .to_logical::<f64>(scale_factor);
+        // macOS places a new window by its content, which starts below the
+        // title bar.
+        let content = window.surface_position().to_logical::<f64>(scale_factor);
+        Some(LogicalPosition::new(
+            frame.x + content.x + WINDOW_CASCADE_OFFSET,
+            frame.y + content.y + WINDOW_CASCADE_OFFSET,
+        ))
     }
 
-    fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
-        #[cfg(target_os = "linux")]
+    /// Whether Finder may open a file here without replacing anything. The file
+    /// picker must be closed, as its image would replace the one from Finder.
+    #[cfg(target_os = "macos")]
+    fn can_take_file(&self) -> bool {
+        self.session.is_empty()
+            && self.file_picker_state == FilePickerState::Closed
+            && self.window_request.is_none()
+    }
+
+    /// Handles a move to another output.
+    ///
+    /// Wayland has no move event for same-scale output transitions. Winit
+    /// updates `current_monitor()` on surface enter/leave, but does not expose
+    /// that update as an application event. The poll deadline in
+    /// [`Self::run_due_work`] ensures this comparison still runs while the
+    /// window is otherwise idle.
+    #[cfg(target_os = "linux")]
+    fn check_wayland_monitor(&mut self) {
         if self
             .gpu
             .as_ref()
             .is_some_and(gpu::GpuState::wayland_monitor_changed)
         {
-            // Wayland has no move event for same-scale output transitions. Winit
-            // updates current_monitor() on surface enter/leave, but does not expose
-            // that update as an application event. The poll deadline below ensures
-            // this comparison still runs while the window is otherwise idle.
-            self.handle_window_moved(event_loop);
+            self.handle_window_moved();
         }
+    }
 
+    /// Runs the work that is due now and returns when more will be due.
+    fn run_due_work(&mut self) -> Option<Instant> {
         let now = Instant::now();
         if self
             .session
@@ -1381,18 +1482,10 @@ impl ApplicationHandler for Application {
             next_deadline
         };
 
-        match next_deadline {
-            Some(deadline) => event_loop.set_control_flow(ControlFlow::WaitUntil(deadline)),
-            None => event_loop.set_control_flow(ControlFlow::Wait),
-        }
+        next_deadline
     }
 
-    fn window_event(
-        &mut self,
-        event_loop: &dyn ActiveEventLoop,
-        _window_id: WindowId,
-        event: WindowEvent,
-    ) {
+    fn handle_window_event(&mut self, event_loop: &dyn ActiveEventLoop, event: WindowEvent) {
         // The UI sees pointer input first. What it consumes, such as a click
         // on a button or a wheel turn over the sidebar, does not also reach
         // the image.
@@ -1402,15 +1495,15 @@ impl ApplicationHandler for Application {
             .is_some_and(|ui| ui.on_window_event(&event));
         let pointer_over_ui = self.ui.as_ref().is_some_and(UiRuntime::pointer_over_ui);
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => self.set_window_request(WindowRequest::Close),
             WindowEvent::SurfaceResized(size) => {
-                self.handle_surface_resized(event_loop, size, self.scale_factor());
+                self.handle_surface_resized(size, self.scale_factor());
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
-                self.handle_scale_factor_changed(event_loop, scale_factor);
+                self.handle_scale_factor_changed(scale_factor);
             }
-            WindowEvent::Moved(_) => self.handle_window_moved(event_loop),
-            WindowEvent::Focused(focused) => self.handle_focus_changed(event_loop, focused),
+            WindowEvent::Moved(_) => self.handle_window_moved(),
+            WindowEvent::Focused(focused) => self.handle_focus_changed(focused),
             WindowEvent::Occluded(false) => self.request_redraw(),
             WindowEvent::DragEntered { id, .. } => self.begin_file_drop(event_loop, id),
             WindowEvent::DragDropped { id, .. } => self.handle_file_dropped(id),
@@ -1449,11 +1542,230 @@ impl ApplicationHandler for Application {
             }
             WindowEvent::PanGesture { delta, .. } => self.handle_pan_gesture(delta),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
-            WindowEvent::KeyboardInput { event, .. } => {
-                self.handle_keyboard_input(event_loop, &event);
-            }
-            WindowEvent::RedrawRequested => self.handle_redraw(event_loop),
+            // Windows reports held keys again as synthetic presses when a window
+            // gets the focus. One press of N would open window after window.
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => self.handle_keyboard_input(&event),
+            WindowEvent::RedrawRequested => self.handle_redraw(),
             _ => {}
+        }
+    }
+}
+
+struct Application<'a> {
+    cli: &'a Cli,
+    decode_limits: DecodeLimits,
+    /// Divided between the viewers.
+    decoded_cache_bytes: u64,
+    /// The error that closed the last window. [`run`] returns it.
+    fatal_error: Option<RuntimeError>,
+    /// The files that Finder asks to open.
+    #[cfg(target_os = "macos")]
+    finder_files: Receiver<Vec<PathBuf>>,
+    proxy: EventLoopProxy,
+    /// Never empty while the event loop runs.
+    viewers: Vec<Viewer>,
+}
+
+impl Application<'_> {
+    /// Adds a viewer and starts to open `path` in it. Its window follows in
+    /// [`Self::create_windows`].
+    fn add_viewer(&mut self, path: Option<PathBuf>) -> Result<(), RuntimeError> {
+        let mut viewer = Viewer::new(
+            self.cli,
+            self.decode_limits,
+            self.decoded_cache_bytes,
+            self.proxy.clone(),
+        )?;
+        if let Some(path) = path {
+            viewer.select_path(path, None);
+        }
+        self.viewers.push(viewer);
+        self.divide_cache_budget();
+        Ok(())
+    }
+
+    /// Closes a window while others stay open.
+    fn remove_viewer(&mut self, index: usize) {
+        self.viewers.remove(index).shutdown();
+        self.divide_cache_budget();
+    }
+
+    fn divide_cache_budget(&mut self) {
+        let budget = self.decoded_cache_bytes / u64_from_usize(self.viewers.len());
+        for viewer in &mut self.viewers {
+            viewer.session.set_cache_budget(budget);
+        }
+    }
+
+    /// Creates the windows of new viewers, each placed next to the one before.
+    fn create_windows(&mut self, event_loop: &dyn ActiveEventLoop) {
+        let mut previous: Option<&Viewer> = None;
+        for viewer in &mut self.viewers {
+            // A viewer that failed is about to be closed.
+            if viewer.window.is_none() && viewer.window_request.is_none() {
+                let position = previous.and_then(Viewer::next_window_position);
+                viewer.create_window(event_loop, position);
+            }
+            previous = Some(viewer);
+        }
+    }
+
+    /// Opens every image in its own window. A window that is still empty is
+    /// used first.
+    #[cfg(target_os = "macos")]
+    fn open_finder_files(&mut self, mut paths: Vec<PathBuf>) {
+        tracing::info!(
+            path_count = paths.len(),
+            "received macOS open-document event"
+        );
+        paths.retain(|path| files::is_supported_image(path));
+        let image_count = paths.len();
+        paths.truncate(MAX_FILES_PER_OPEN);
+        for path in paths {
+            if let Some(viewer) = self
+                .viewers
+                .iter_mut()
+                .find(|viewer| viewer.can_take_file())
+            {
+                viewer.select_path(path, None);
+                if let Some(window) = viewer.window.as_ref() {
+                    window.set_minimized(false);
+                    window.focus_window();
+                }
+            } else if let Err(error) = self.add_viewer(Some(path)) {
+                self.report_window_failure(&error, NEW_WINDOW_FAILURE);
+                return;
+            }
+        }
+        if image_count == 0 {
+            self.notify(Notice::error(
+                "Failed to open the files: no supported image",
+            ));
+        } else if image_count > MAX_FILES_PER_OPEN {
+            self.notify(Notice::info(format!(
+                "Opened the first {MAX_FILES_PER_OPEN} of {image_count} images"
+            )));
+        }
+    }
+
+    /// Does what the viewers asked for. An error closes only its own window,
+    /// unless that is the last one.
+    fn handle_window_requests(&mut self, event_loop: &dyn ActiveEventLoop) {
+        while let Some(index) = self
+            .viewers
+            .iter()
+            .position(|viewer| viewer.window_request.is_some())
+        {
+            let Some(request) = self.viewers[index].window_request.take() else {
+                break;
+            };
+            let is_last = self.viewers.len() == 1;
+            match request {
+                WindowRequest::New => {
+                    if let Err(error) = self.add_viewer(None) {
+                        self.report_window_failure(&error, NEW_WINDOW_FAILURE);
+                    }
+                    self.create_windows(event_loop);
+                }
+                // The last viewer stays until the event loop has ended.
+                WindowRequest::Close if is_last => event_loop.exit(),
+                // An open file picker would keep the closed window on the screen.
+                WindowRequest::Close
+                    if self.viewers[index].file_picker_state == FilePickerState::Open => {}
+                WindowRequest::Close => self.remove_viewer(index),
+                WindowRequest::Fail(error) if is_last => {
+                    self.fatal_error = Some(error);
+                    event_loop.exit();
+                }
+                WindowRequest::Fail(error) => {
+                    let message = if self.viewers[index].window.is_some() {
+                        "Failed to update a window, so it was closed"
+                    } else {
+                        NEW_WINDOW_FAILURE
+                    };
+                    self.remove_viewer(index);
+                    self.report_window_failure(&error, message);
+                }
+            }
+        }
+    }
+
+    fn report_window_failure(&mut self, error: &RuntimeError, message: &str) {
+        tracing::error!(category = error.category(), %error, "{message}");
+        self.notify(Notice::error(message));
+    }
+
+    /// Shows `notice` in the focused window, or else in the newest one. A new
+    /// viewer without a window yet counts as focused, as its window will be.
+    fn notify(&mut self, notice: Notice) {
+        let focused = self.viewers.iter().rposition(|viewer| {
+            viewer
+                .window
+                .as_ref()
+                .is_none_or(|window| window.has_focus())
+        });
+        let index = focused.unwrap_or(self.viewers.len() - 1);
+        self.viewers[index].session.notify(notice);
+    }
+}
+
+impl ApplicationHandler for Application<'_> {
+    fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
+        // Tabs would hide the images that are opened to compare them.
+        #[cfg(target_os = "macos")]
+        event_loop.set_allows_automatic_window_tabbing(false);
+        self.create_windows(event_loop);
+    }
+
+    fn proxy_wake_up(&mut self, _event_loop: &dyn ActiveEventLoop) {
+        #[cfg(target_os = "macos")]
+        while let Ok(paths) = self.finder_files.try_recv() {
+            self.open_finder_files(paths);
+        }
+        for viewer in &mut self.viewers {
+            while let Ok(event) = viewer.event_receiver.try_recv() {
+                viewer.handle_user_event(event);
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &dyn ActiveEventLoop) {
+        // This can fail, so it runs before the window requests are handled.
+        #[cfg(target_os = "linux")]
+        for viewer in &mut self.viewers {
+            viewer.check_wayland_monitor();
+        }
+        // Every event ends here. So apart from the first windows, all are
+        // opened and closed in this one place.
+        self.create_windows(event_loop);
+        self.handle_window_requests(event_loop);
+        let next_deadline = self
+            .viewers
+            .iter_mut()
+            .filter_map(Viewer::run_due_work)
+            .min();
+        event_loop
+            .set_control_flow(next_deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &dyn ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let viewer = self.viewers.iter_mut().find(|viewer| {
+            viewer
+                .window
+                .as_ref()
+                .is_some_and(|window| window.id() == window_id)
+        });
+        if let Some(viewer) = viewer {
+            viewer.handle_window_event(event_loop, event);
         }
     }
 }
@@ -1474,84 +1786,43 @@ pub(super) fn run(cli: &Cli) -> Result<(), AppError> {
     event_loop_builder.with_wayland();
     let mut event_loop = event_loop_builder.build()?;
 
-    let (event_sender, event_receiver) = mpsc::channel();
-    let event_sender = UserEventSender {
-        sender: event_sender,
-        proxy: event_loop.create_proxy(),
-    };
+    let proxy = event_loop.create_proxy();
+    #[cfg(target_os = "macos")]
+    let (finder_sender, finder_files) = mpsc::channel();
     #[cfg(target_os = "macos")]
     let _open_files = {
-        let event_sender = event_sender.clone();
+        let proxy = proxy.clone();
         let open_files = winit_macos_open::OpenFiles::install(move |paths| {
-            event_sender.send(UserEvent::OpenFiles(paths));
+            if finder_sender.send(paths).is_ok() {
+                proxy.wake_up();
+            }
         });
         if open_files.is_none() {
             tracing::warn!("macOS open-document handling is unavailable");
         }
         open_files
     };
-    let decode_event_sender = event_sender.clone();
-    let decode_coordinator = DecodeCoordinator::spawn(decode_limits, move |completion| {
-        decode_event_sender.send(UserEvent::DecodeComplete(Box::new(completion)));
-    })
-    .map_err(RuntimeError::DecodeCoordinator)?;
     let mut application = Application {
-        applied_cursor: None,
-        cursor_hide_deadline: None,
-        cursor_position: None,
-        cursor_visibility: CursorVisibility::Visible,
-        display_change_pending: Arc::new(AtomicBool::new(false)),
-        startup_diagnostics: if cli.diagnostics {
-            StartupDiagnosticsState::Pending
-        } else {
-            StartupDiagnosticsState::Finished
-        },
+        cli,
+        decode_limits,
+        decoded_cache_bytes,
         fatal_error: None,
-        event_receiver,
-        event_sender,
-        file_picker_state: FilePickerState::Closed,
-        folder_position: None,
-        navigation_position: None,
-        fullscreen: FullscreenState::Windowed,
-        gpu: None,
-        gpu_options: gpu::GpuOptions {
-            output_mode: cli.output,
-            background: cli.background,
-            diagnostics: cli.diagnostics,
-            memory_limit_bytes: mib_to_bytes(cli.gpu_memory),
-        },
-        info_visible: false,
-        is_dragging: false,
-        last_drag_position: None,
-        modifiers: ModifiersState::empty(),
-        pending_drop: None,
-        pinch_fit_block: None,
-        primary_click: PrimaryClickTracker::default(),
-        // No surface exists yet, so gain map images start as their SDR image
-        // unless the output is forced to PQ.
-        session: ImageSession::new(
-            decoded_cache_bytes,
-            decode_coordinator,
-            gpu::gain_map_rendition(cli.output, false),
-        ),
-        title_hdr_surface: None,
-        toolbar: cli.toolbar,
-        ui: None,
-        ui_cursor: None,
-        window: None,
+        #[cfg(target_os = "macos")]
+        finder_files,
+        proxy,
+        viewers: Vec::new(),
     };
-
     // Only the command line can supply a relative path. The file picker,
     // drops, and folder navigation give absolute ones.
-    if let Some(path) = cli.image.as_deref() {
-        application.select_path(absolute_path(path), None);
-    }
+    application.add_viewer(cli.image.as_deref().map(absolute_path))?;
 
     let event_loop_result = event_loop
         .run_on_demand_ext()
         .expect("every desktop winit backend supports running on demand")
         .run_app_on_demand(&mut application);
-    application.shutdown();
+    for viewer in &mut application.viewers {
+        viewer.shutdown();
+    }
     event_loop_result?;
     application
         .fatal_error

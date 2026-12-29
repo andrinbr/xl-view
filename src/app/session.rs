@@ -17,7 +17,7 @@ use super::decoded_cache::{CachedDecodedImage, DecodedImageCache};
 use super::files::{file_name, io_failure_reason, open_failure};
 use super::folder::{FolderDirection, FolderPosition, FolderReadError, NeighborPaths};
 use super::info::{DecodeTiming, LoadedImageSummary};
-use crate::ui::Notice;
+use crate::ui::{Notice, Progress};
 
 const PREFETCH_DELAY: Duration = Duration::from_millis(250);
 
@@ -117,8 +117,9 @@ pub(super) struct ImageSession {
     rendition: Rendition,
     /// Stops retrying a swap of the shown image after it failed once.
     rendition_swap_failed: bool,
-    /// The direction of a folder search that is still running.
-    searching: Option<FolderDirection>,
+    /// The direction of a folder search that is still running, and when it
+    /// began.
+    searching: Option<(FolderDirection, Instant)>,
     selection_generation: u64,
     /// Waits here until the UI takes it.
     notice: Option<Notice>,
@@ -725,7 +726,7 @@ impl ImageSession {
         };
         self.navigation_generation = self.navigation_generation.wrapping_add(1);
         let generation = self.navigation_generation;
-        self.searching = Some(direction);
+        self.searching = Some((direction, Instant::now()));
         Some(NavigationRequest {
             generation,
             direction,
@@ -991,6 +992,12 @@ impl ImageSession {
         self.loaded_image.as_ref()
     }
 
+    /// Whether no image is shown or on its way, so a new one replaces nothing.
+    #[cfg(any(test, target_os = "macos"))]
+    pub(super) const fn is_empty(&self) -> bool {
+        self.loaded_image.is_none() && self.pending_open.is_none() && self.searching.is_none()
+    }
+
     pub(super) const fn has_loaded_image(&self) -> bool {
         self.loaded_image.is_some()
     }
@@ -1002,13 +1009,30 @@ impl ImageSession {
     /// What is in progress, for the window title. A rendition swap is not
     /// shown, because the picture stays the same.
     pub(super) fn status_message(&self) -> Option<String> {
-        if let Some(direction) = self.searching {
+        if let Some((direction, _)) = self.searching {
             return Some(format!("Looking for the {} image…", direction.as_str()));
         }
         self.pending_open
             .as_ref()
             .filter(|open| !open.rendition_swap)
             .map(|open| format!("Opening {}…", file_name(&open.path)))
+    }
+
+    /// The same for the toast, which appears after a delay.
+    pub(super) fn progress(&self) -> Option<Progress> {
+        let (text, started) = if let Some((direction, started)) = self.searching {
+            let direction = direction.as_str();
+            (format!("Still looking for the {direction} image…"), started)
+        } else {
+            let open = self
+                .pending_open
+                .as_ref()
+                .filter(|open| !open.rendition_swap)?;
+            let name = file_name(&open.path);
+            (format!("Still opening {name}…"), open.started)
+        };
+        let age = started.elapsed();
+        Some(Progress { text, age })
     }
 
     /// Shows `notice` in a toast, in place of any notice not yet taken.
@@ -1046,6 +1070,10 @@ impl ImageSession {
             self.current_image_presentation,
             ImagePresentationState::Presented
         )
+    }
+
+    pub(super) fn set_cache_budget(&mut self, maximum_bytes: u64) {
+        self.decoded_cache.set_maximum_bytes(maximum_bytes);
     }
 
     pub(super) fn shutdown(&mut self) {

@@ -114,15 +114,17 @@ impl DisplayTargetProvider {
         if let Err(error) = std::thread::Builder::new()
             .name("xl-view-wayland-color-management".to_owned())
             .spawn(move || {
-                let error = loop {
+                // The provider holds the other reference. Once its window has
+                // closed, the next display event ends this thread.
+                while Arc::strong_count(&state.snapshot) > 1 {
                     if let Err(error) = event_queue.blocking_dispatch(&mut state) {
-                        break error;
+                        tracing::warn!(
+                            %error,
+                            "stopped monitoring Wayland color-management output changes"
+                        );
+                        break;
                     }
-                };
-                tracing::warn!(
-                    %error,
-                    "stopped monitoring Wayland color-management output changes"
-                );
+                }
             })
         {
             tracing::warn!(%error, "failed to monitor Wayland color-management output changes");

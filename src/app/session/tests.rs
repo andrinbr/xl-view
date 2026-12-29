@@ -181,7 +181,10 @@ fn current_demand_failure_clears_pending_state_and_reports_the_error() {
     let (path, key, _) = decoded_fixture();
     let queue = FakeDecodeQueue::new(DecodeQueueDisposition::Queued);
     let mut session = ImageSession::with_decode_queue(64 * 1024 * 1024, queue);
+    assert!(session.is_empty());
     assert!(session.select_path(path.clone(), None).is_none());
+    // Another file from Finder must not replace an image that is still opening.
+    assert!(!session.is_empty());
 
     let effect = session.handle_decode_completion(DecodeCompletion {
         decode_time: Duration::from_millis(10),
@@ -195,6 +198,7 @@ fn current_demand_failure_clears_pending_state_and_reports_the_error() {
 
     assert!(matches!(effect, DecodeEffect::StatusChanged));
     assert!(session.pending_open.is_none());
+    assert!(session.is_empty());
     // The title no longer says that the image is opening.
     assert_eq!(session.status_message(), None);
     assert_eq!(
@@ -894,6 +898,10 @@ fn a_search_without_a_result_keeps_the_pending_open_in_the_title() {
         session.status_message().as_deref(),
         Some("Looking for the next image…")
     );
+    let progress = session.progress().unwrap();
+    assert_eq!(progress.text, "Still looking for the next image…");
+    let open = session.pending_open.as_mut().unwrap();
+    open.started = open.started.checked_sub(Duration::from_secs(10)).unwrap();
     session.handle_navigation_result(
         request.generation,
         request.direction,
@@ -901,6 +909,10 @@ fn a_search_without_a_result_keeps_the_pending_open_in_the_title() {
         Ok(None),
     );
     assert_eq!(session.status_message(), opening);
+    // The search does not start its time over.
+    let progress = session.progress().unwrap();
+    assert_eq!(progress.text, "Still opening ramp-pq-1000.jxl…");
+    assert!(progress.age >= Duration::from_secs(10));
 }
 
 #[test]

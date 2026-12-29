@@ -22,8 +22,9 @@ to_tiff() {
 }
 
 # Twins of JPEG XL fixtures: the test pattern, 3x2 grayscale, 3x2 RGB with an
-# Adobe RGB profile, and 3x2 RGB with alpha.
-for name in pattern-srgb grayscale icc alpha
+# Adobe RGB profile, 3x2 RGB with alpha, and 3x1 PQ with P3 primaries. TIFF has
+# no other way to name PQ than the ICC profile, which djxl writes.
+for name in pattern-srgb grayscale icc alpha hdr-p3-pq
 do
     djxl "$jxl_fixtures/$name.jxl" "$work/$name.png" --num_threads=1 --quiet
 done
@@ -31,6 +32,7 @@ to_tiff "$work/pattern-srgb.png" "$fixtures/pattern-srgb.tif" \
     -compress LZW -define tiff:predictor=2 -define tiff:rows-per-strip=100
 to_tiff "$work/grayscale.png" "$fixtures/grayscale.tif" -compress None
 to_tiff "$work/icc.png" "$fixtures/icc.tif" -compress Zip
+to_tiff "$work/hdr-p3-pq.png" "$fixtures/hdr-p3-pq-icc.tif" -compress None
 to_tiff "$work/alpha.png" "$fixtures/alpha.tif" \
     -compress RLE -define tiff:alpha=unassociated
 to_tiff "$work/alpha.png" "$fixtures/alpha-associated.tif" \

@@ -25,7 +25,7 @@
 //! [`Rendition`](super::Rendition) selects which of the two a decode produces.
 
 use std::borrow::Cow;
-use std::io::{BufReader, IoSliceMut, Read, Seek};
+use std::io::{IoSliceMut, Read, Seek, SeekFrom};
 
 use jxl::api::{
     Event, ExtraChannel, JxlAuxBox, JxlAuxBoxType, JxlBasicInfo, JxlBitDepth, JxlBitstreamInput,
@@ -42,7 +42,7 @@ use self::gain_map::CaptureInput;
 use super::gain_map::BaseImage;
 use super::pipeline::{
     AlphaMode, Prepared, SampleFormat, SourceCalibration, SourceHeader, allocate_vec,
-    color_encoding, dynamic_range,
+    color_encoding, dynamic_range, hdr_profile,
 };
 use super::rows;
 use super::{
@@ -56,23 +56,23 @@ const XML: JxlAuxBoxType = JxlAuxBoxType(*b"xml ");
 // An Exif box starts with the big-endian offset of its TIFF header.
 const EXIF_OFFSET_BYTES: usize = 4;
 
-/// Decodes a file or memory whose start `reader` may already hold in its
-/// buffer.
-pub(super) fn decode(
-    reader: &mut BufReader<impl Read + Seek>,
-    request: &DecodeRequest<'_>,
-) -> DecodeResult {
-    decode_input(&mut FileInput(reader), request)
+pub(super) fn decode(input: impl Read + Seek, request: &DecodeRequest<'_>) -> DecodeResult {
+    decode_input(&mut FileInput(input), request)
 }
 
 // Use the default read-based skip: seeking past EOF would hide truncated boxes.
-struct FileInput<'a, R>(&'a mut BufReader<R>);
-impl<R: Read + Seek> JxlBitstreamInput for FileInput<'_, R> {
+struct FileInput<R>(R);
+impl<R: Read + Seek> JxlBitstreamInput for FileInput<R> {
+    // `jxl` calls this before every section. The input knows its length, so
+    // these seeks do not reach the file.
     fn available_bytes(&mut self) -> std::io::Result<usize> {
-        self.0.available_bytes()
+        let position = self.0.stream_position()?;
+        let end = self.0.seek(SeekFrom::End(0))?;
+        self.0.seek(SeekFrom::Start(position))?;
+        Ok(usize::try_from(end.saturating_sub(position)).unwrap_or(usize::MAX))
     }
     fn read(&mut self, buffers: &mut [IoSliceMut<'_>]) -> std::io::Result<usize> {
-        JxlBitstreamInput::read(self.0, buffers)
+        self.0.read_vectored(buffers)
     }
 }
 
@@ -151,6 +151,8 @@ fn decode_input(input: &mut impl JxlBitstreamInput, request: &DecodeRequest<'_>)
     let embedded_profile = decoder
         .embedded_color_profile()
         .expect("color profile follows BasicInfo");
+    let embedded_hdr = hdr_profile(embedded_profile);
+    let embedded_profile = embedded_hdr.as_ref().unwrap_or(embedded_profile);
     // basic_info().size is already oriented when adjust_orientation is enabled.
     let width = u32::try_from(info.size.0).map_err(|_| DecodeError::SizeOverflow)?;
     let height = u32::try_from(info.size.1).map_err(|_| DecodeError::SizeOverflow)?;
@@ -196,6 +198,8 @@ fn decode_input(input: &mut impl JxlBitstreamInput, request: &DecodeRequest<'_>)
         .output_color_profile()
         .expect("output profile follows BasicInfo");
     let in_embedded_encoding = Some(output_profile) == decoder.embedded_color_profile();
+    let output_hdr = hdr_profile(output_profile);
+    let output_profile = output_hdr.as_ref().unwrap_or(output_profile);
     let alpha = associated_alpha
         .map(|associated| alpha_mode(associated, calibration, in_embedded_encoding && !cmyk))
         .transpose()?;

@@ -4,6 +4,7 @@
 use jxl::api::{JxlTransferFunction, RenderingIntent};
 
 use super::*;
+use crate::decode::pipeline::icc_profile;
 
 const UNIT: [(i32, u32); 5] = [(0, 1), (0, 1), (1, 1), (0, 1), (0, 1)];
 
@@ -181,7 +182,8 @@ fn icc_profiles_give_the_gain_space_of_their_encoding() {
             assert!((actual - expected).abs() < 1e-4, "{actual} vs {expected}");
         }
     }
-    // A PQ profile is a LUT profile whose CICP tag names its primaries.
+    // The lookup tables of a PQ profile give no gain space, but its `cicp` tag
+    // does.
     for primaries in [JxlPrimaries::SRGB, JxlPrimaries::P3, JxlPrimaries::BT2100] {
         let expected = GainSpace::for_profile(&rgb_profile(primaries.clone())).unwrap();
         let pq = JxlColorProfile::Simple(JxlColorEncoding::RgbColorSpace {
@@ -190,7 +192,7 @@ fn icc_profiles_give_the_gain_space_of_their_encoding() {
             transfer_function: JxlTransferFunction::PQ,
             rendering_intent: RenderingIntent::Relative,
         });
-        let icc = JxlColorProfile::Icc(pq.try_as_icc().unwrap().to_vec());
+        let icc = icc_profile(pq.try_as_icc().unwrap().to_vec(), 3).unwrap();
         let actual = GainSpace::for_profile(&icc).unwrap();
         assert_eq!(
             actual.map(|space| space.from_gain),
@@ -208,51 +210,6 @@ fn icc_profiles_give_the_gain_space_of_their_encoding() {
         GainSpace::for_profile(&gray).err(),
         Some(Reason::UnsupportedProfile)
     );
-}
-
-#[test]
-fn cicp_primaries_need_a_well_formed_rgb_profile() {
-    let pq = JxlColorProfile::Simple(JxlColorEncoding::RgbColorSpace {
-        white_point: JxlWhitePoint::D65,
-        primaries: JxlPrimaries::P3,
-        transfer_function: JxlTransferFunction::PQ,
-        rendering_intent: RenderingIntent::Relative,
-    });
-    let icc = pq.try_as_icc().unwrap().to_vec();
-    assert_eq!(icc_cicp_primaries(&icc), Some(12));
-
-    // The tag table lies before the tag data, so its first `cicp` is the
-    // tag's entry: signature, offset and size.
-    let entry = 132
-        + icc[132..]
-            .chunks(12)
-            .position(|tag| tag.starts_with(b"cicp"))
-            .unwrap()
-            * 12;
-    let offset = u32::from_be_bytes(icc[entry + 4..entry + 8].try_into().unwrap());
-    let edited = |at: usize, bytes: &[u8]| {
-        let mut edited = icc.clone();
-        edited[at..at + bytes.len()].copy_from_slice(bytes);
-        edited
-    };
-    for (case, icc) in [
-        (
-            "a tag without room for its code points",
-            edited(entry + 8, &8_u32.to_be_bytes()),
-        ),
-        (
-            "a profile that ends before the tag",
-            edited(0, &offset.to_be_bytes()),
-        ),
-        ("no profile signature", edited(36, b"none")),
-        ("a CMYK profile", edited(16, b"CMYK")),
-        (
-            "YCbCr matrix coefficients",
-            edited(usize::try_from(offset).unwrap() + 10, &[1]),
-        ),
-    ] {
-        assert_eq!(icc_cicp_primaries(&icc), None, "{case}");
-    }
 }
 
 fn hdrgm(properties: &[(&str, &[&str])]) -> Result<Metadata, Reason> {

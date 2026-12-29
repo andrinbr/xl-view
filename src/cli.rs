@@ -26,11 +26,11 @@ pub struct Cli {
     #[arg(long, value_enum, default_value = "auto")]
     pub toolbar: ToolbarMode,
 
-    /// Decoded-image cache budget in MiB [default: 25% of system RAM, at least 2048, a value of 0 disables the cache]
+    /// Decoded-image cache budget in MiB, shared by all windows [default: 25% of system RAM, at least 2048, a value of 0 disables the cache]
     #[arg(long, value_name = "MIB")]
     pub cache: Option<u64>,
 
-    /// Maximum GPU image memory in MiB
+    /// Maximum GPU image memory per window in MiB
     #[arg(long, value_name = "MIB", default_value_t = DEFAULT_GPU_MEMORY_MIB, value_parser = clap::value_parser!(u64).range(1..))]
     pub gpu_memory: u64,
 }

@@ -3,7 +3,8 @@
 //! The color encoding comes from the highest-priority chunk the file has, in
 //! the order of PNG-3: cICP, iCCP, sRGB, then gAMA and cHRM, else sRGB. A cICP
 //! with unsupported code points gives way to the next chunk, as PNG-3 asks.
-//! Only cICP signals PQ and HLG, and both make an HDR claim by their transfer.
+//! PQ and HLG come from cICP or from the `cicp` tag of an ICC profile. An image
+//! with one of them always counts as HDR.
 //! cLLI and mDCV are not read: they describe the content and the mastering
 //! display rather than a target. Video metadata also counts content light in
 //! whole nits, where PNG counts in 0.0001 nits, so copied values are off.
@@ -30,7 +31,7 @@ use png::{
     Transformations,
 };
 
-use crate::color::{SourceDynamicRange, SourceIntensityTarget};
+use crate::color::SourceDynamicRange;
 use crate::metadata::{MAX_METADATA_BYTES, XmpMetadata, parse_exif, parse_xmp};
 
 use super::pipeline::{
@@ -113,9 +114,7 @@ pub(super) fn decode(input: impl BufRead + Seek, request: &DecodeRequest<'_>) ->
         } else {
             SampleFormat::Unorm16
         },
-        // HLG decodes for the 1,000-nit reference display, which also makes
-        // the HDR claim of PQ and HLG.
-        calibration: SourceCalibration::new(dynamic_range, SourceIntensityTarget::FALLBACK),
+        calibration: SourceCalibration::without_target(dynamic_range),
         // Narrow-range codes beyond black and white keep the headroom and
         // footroom of HLG. An SDR image shows nothing beyond white, and a gamma
         // curve cannot evaluate below black, so SDR clamps. Full-range codes

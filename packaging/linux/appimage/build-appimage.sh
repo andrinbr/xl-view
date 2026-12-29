@@ -27,6 +27,11 @@ install -m 0755 \
     "$release_dir/xl-view" \
     "$package_dir/xl-view"
 
+# cargo-packager downloads an AppRun that changes the working directory, which
+# breaks relative paths on the command line. It uses this file if it exists.
+APP_RUN=packaging/linux/appimage/AppRun.sh
+install -D -m 0755 "$APP_RUN" "$HOME/.cache/.cargo-packager/AppImage/AppRun-$ARCH"
+
 # Package the binary and metadata as an AppImage.
 APPIMAGE_EXTRACT_AND_RUN=1 LDAI_UPDATE_INFORMATION="$UPDATE_INFORMATION" cargo packager \
     --config "$PACKAGER_CONFIG" \
@@ -97,10 +102,8 @@ if grep -qE '/(libX11|libGL|libEGL|libGLES|libvulkan|libwayland|libdrm|libgbm)[^
     exit 1
 fi
 
-if grep -aqE 'VK_(ICD_FILENAMES|LAYER_PATH)' "$appdir/AppRun"; then
-    echo "AppRun overrides the host Vulkan loader configuration" >&2
-    exit 1
-fi
+cmp "$APP_RUN" "$appdir/AppRun" \
+    || { echo "AppImage does not contain $APP_RUN" >&2; exit 1; }
 
 # The binary's --version reflects Cargo.toml. The Packager config and the
 # AppStream release entry must agree with it.

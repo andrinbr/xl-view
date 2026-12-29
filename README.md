@@ -11,10 +11,12 @@
   [![Maintainability Rating](https://sonarcloud.io/api/project_badges/measure?project=andrinbr_xl-view&metric=sqale_rating)](https://sonarcloud.io/summary/new_code?id=andrinbr_xl-view)
 
   ![XL-View showing an example image](docs/screenshots/xl-view-example-image.png)
-</div>
 
-XL-View is a native HDR still-image viewer for Linux, Windows, and macOS,
-built for large images such as panoramas.
+  XL-View is a native HDR still-image viewer for Linux, macOS, and Windows,
+  built for large images.
+
+  <a href="https://github.com/andrinbr/xl-view/releases/latest"><img src="docs/download-button.svg" alt="Download XL-View for Linux, macOS and Windows" height="64" /></a>
+</div>
 
 ## Features
 
@@ -33,18 +35,17 @@ built for large images such as panoramas.
 
 ## Installation
 
-Prebuilt packages for Linux and Windows (x86_64 and ARM64) and macOS (Apple silicon)
-are available from the
-[releases page](https://github.com/andrinbr/xl-view/releases).
+Download the [latest version](https://github.com/andrinbr/xl-view/releases/latest)
+and pick the file for your computer from the table at the top of that page.
 
 ### Linux
 
-Download the AppImage for your architecture, `x86_64` or `aarch64`, make it
-executable, and run it:
+Make the AppImage executable and run it. Replace `FILENAME.AppImage` with the
+name of the file you downloaded:
 
 ```console
-chmod +x xl-view-vX.Y.Z-linux-ARCH.AppImage
-./xl-view-vX.Y.Z-linux-ARCH.AppImage path/to/image.jxl
+chmod +x FILENAME.AppImage
+./FILENAME.AppImage path/to/image.jxl
 ```
 
 As an alternative to running it directly, you can integrate the AppImage into
@@ -54,17 +55,16 @@ downloaded file and it handles installation and the menu entry.
 
 ### macOS
 
-Download the DMG and drag XL-View into Applications. XL-View is currently
-unsigned, so macOS may block it on first launch. Remove its quarantine
-attribute before opening it:
+Open the DMG and drag XL-View into Applications. XL-View is not notarized by
+Apple, so macOS blocks it the first time. To allow it:
 
-```console
-xattr -dr com.apple.quarantine /Applications/XL-View.app
-```
+1. Open XL-View and click **Done** in the warning.
+2. Open **System Settings > Privacy & Security** and scroll down to **Security**.
+3. Click **Open Anyway** next to the message about XL-View and confirm.
 
 ### Windows
 
-Download either the Setup executable or the portable ZIP. Setup installs
+Download either the installer or the portable ZIP. The installer sets up
 XL-View for the current user. The portable ZIP can be extracted anywhere and
 run without installation.
 The Windows binaries are currently unsigned, so Windows may show a SmartScreen
@@ -116,8 +116,8 @@ Options:
       --output <OUTPUT>          Select the display output encoding [default: auto] [possible values: auto, pq, sdr]
       --background <BACKGROUND>  Select the background used outside and behind transparent image pixels [default: black] [possible values: black, middle-gray, white, checkerboard]
       --toolbar <TOOLBAR>        Select whether the toolbar hides when idle, stays pinned or stays hidden [default: auto] [possible values: auto, pinned, hidden]
-      --cache <MIB>              Decoded-image cache budget in MiB [default: 25% of system RAM, at least 2048, a value of 0 disables the cache]
-      --gpu-memory <MIB>         Maximum GPU image memory in MiB [default: 1024]
+      --cache <MIB>              Decoded-image cache budget in MiB, shared by all windows [default: 25% of system RAM, at least 2048, a value of 0 disables the cache]
+      --gpu-memory <MIB>         Maximum GPU image memory per window in MiB [default: 1024]
   -h, --help                     Print help
   -V, --version                  Print version
 ```
@@ -151,7 +151,10 @@ pin or hide the toolbar, and `--cache` / `--gpu-memory` to tune memory use.
 | `T` | Cycle toolbar (auto-hide, pinned, hidden) |
 | `F11` / `Enter` | Toggle fullscreen |
 | `Esc` | Leave fullscreen |
-| `Q` / `Ctrl+Q` | Quit |
+| `N` / `Ctrl+N` | New window |
+| `Q` / `Ctrl+W` | Close window |
+
+On macOS, `Cmd` works like `Ctrl`.
 
 ### Mouse and touchpad
 

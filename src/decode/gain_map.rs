@@ -14,13 +14,10 @@
 
 use std::cmp::Ordering;
 
-use jxl::api::{
-    JxlColorEncoding, JxlColorProfile, JxlPrimaries, JxlTransferFunction, JxlWhitePoint,
-    RenderingIntent,
-};
+use jxl::api::{JxlColorEncoding, JxlColorProfile, JxlPrimaries, JxlWhitePoint};
 use moxcms::{ColorProfile, DataColorSpace};
 
-use super::pipeline::{cicp_primaries, lut_profile, working_profile};
+use super::pipeline::{lut_profile, working_profile};
 use super::{GainMapSkipReason, GainMapStatus, MAX_FINITE_F16, Rendition, SourceDynamicRange};
 use crate::metadata::xmp_properties;
 use crate::units::usize_from_u32;
@@ -162,7 +159,9 @@ impl<'a> Reader<'a> {
     }
 
     fn array<const N: usize>(&mut self) -> Result<[u8; N], Reason> {
-        Ok(self.take(N)?.try_into().expect("the length was checked"))
+        let (head, tail) = self.0.split_first_chunk().ok_or(Reason::Malformed)?;
+        self.0 = tail;
+        Ok(*head)
     }
 
     pub(super) fn u8(&mut self) -> Result<u8, Reason> {
@@ -210,7 +209,7 @@ pub(super) struct Metadata {
 }
 
 /// One channel's parameters, as the f32 values the pixels are computed with.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Channel {
     gain_min: f32,
     gain_max: f32,
@@ -401,7 +400,14 @@ impl Channel {
     /// so the result is positive and finite: filtering can round a sample
     /// past 1, and the sum can round past the largest gain.
     fn multiplier(&self, sample: f32, weight: f32) -> f32 {
-        let shaped = sample.clamp(0.0, 1.0).powf(self.exponent);
+        let sample = sample.clamp(0.0, 1.0);
+        // With a gamma of 1, `powf` would return the sample unchanged.
+        // Skipping the call makes decoding faster.
+        let shaped = if self.exponent.to_bits() == 1.0_f32.to_bits() {
+            sample
+        } else {
+            sample.powf(self.exponent)
+        };
         let log_gain = (self.gain_min + shaped * (self.gain_max - self.gain_min))
             .clamp(self.gain_min, self.gain_max);
         (log_gain * weight).exp2()
@@ -435,28 +441,10 @@ impl GainSpace {
                     .and_then(|icc| ColorProfile::new_from_slice(&icc).ok())
                     .and_then(|icc| working_space_matrix(&icc))
             }
-            JxlColorProfile::Icc(icc) => {
-                let matrix = ColorProfile::new_from_slice(icc)
-                    .ok()
-                    .as_ref()
-                    .and_then(working_space_matrix);
-                if matrix.is_none() {
-                    // A LUT profile, such as the PQ profile libultrahdr gives
-                    // an alternate image, may still name its primaries in a
-                    // CICP tag. Gains need nothing else of it.
-                    let (white_point, primaries) = icc_cicp_primaries(icc)
-                        .and_then(cicp_primaries)
-                        .ok_or(Reason::UnsupportedProfile)?;
-                    let encoding = JxlColorEncoding::RgbColorSpace {
-                        white_point,
-                        primaries,
-                        transfer_function: JxlTransferFunction::Linear,
-                        rendering_intent: RenderingIntent::Relative,
-                    };
-                    return Self::for_profile(&JxlColorProfile::Simple(encoding));
-                }
-                matrix
-            }
+            JxlColorProfile::Icc(icc) => ColorProfile::new_from_slice(icc)
+                .ok()
+                .as_ref()
+                .and_then(working_space_matrix),
             JxlColorProfile::Simple(_) => None,
         };
         matrix
@@ -496,41 +484,6 @@ fn working_space_matrix(source: &ColorProfile) -> Option<[[f64; 3]; 3]> {
     }
     let target = ColorProfile::new_from_slice(&working_profile().try_as_icc()?).ok()?;
     Some(source.transform_matrix(&target).v)
-}
-
-/// The color primaries code point of the CICP tag of an RGB ICC profile. It
-/// is read from the bytes, because `moxcms` rejects some profiles that carry
-/// one, such as the PQ profile of libultrahdr. The header and the tag are
-/// checked as ICC.1:2022 lays them out.
-fn icc_cicp_primaries(icc: &[u8]) -> Option<u8> {
-    let u32_of = |bytes: &[u8]| {
-        let value = u32::from_be_bytes(bytes.get(..4)?.try_into().ok()?);
-        usize::try_from(value).ok()
-    };
-    // The header starts with the profile size, and holds the data color
-    // space at byte 16 and the profile signature at byte 36.
-    let icc = icc.get(..u32_of(icc)?)?;
-    if icc.get(16..20)? != b"RGB " || icc.get(36..40)? != b"acsp" {
-        return None;
-    }
-    // A tag count follows the 128-byte header, then 12 bytes per tag: its
-    // signature, offset and size.
-    let tags = icc
-        .get(132..)?
-        .get(..u32_of(icc.get(128..)?)?.checked_mul(12)?)?;
-    let tag = tags
-        .as_chunks::<12>()
-        .0
-        .iter()
-        .find(|tag| tag[..4] == *b"cicp")?;
-    let cicp = icc
-        .get(u32_of(&tag[4..])?..)?
-        .get(..u32_of(&tag[8..])?)?
-        .get(..12)?;
-    // The type signature and four reserved bytes precede the primaries, the
-    // transfer, the matrix coefficients, which are 0 for RGB samples, and the
-    // range.
-    (cicp[..4] == *b"cicp" && cicp[10] == 0).then_some(cicp[8])
 }
 
 /// `None` for a singular matrix. `moxcms` would substitute the identity.
@@ -624,6 +577,8 @@ impl Axis {
 pub(super) struct GainMap {
     samples: Samples,
     channels: [Channel; 3],
+    /// Whether red, green and blue always have the same gain.
+    uniform: bool,
     space: Option<GainSpace>,
     base_width: usize,
     /// `None` when the gain map has the base image's dimensions.
@@ -654,9 +609,11 @@ impl GainMap {
                     Axis::new(samples.height, base.height),
                 )
             });
+        let uniform = samples.channels == 1 && metadata.channels == [metadata.channels[0]; 3];
         Self {
             samples,
             channels: metadata.channels,
+            uniform,
             space,
             base_width,
             resampling,
@@ -677,8 +634,7 @@ impl GainMap {
         for (offset, pixel) in rgb.as_chunks_mut::<3>().0.iter_mut().enumerate() {
             let index = first_pixel + offset;
             let gains = self.gains(index % self.base_width, index / self.base_width);
-            let mut value = [pixel[0], pixel[1], pixel[2]]
-                .map(|value| value.clamp(-INTERMEDIATE_LIMIT, INTERMEDIATE_LIMIT));
+            let mut value = pixel.map(|value| value.clamp(-INTERMEDIATE_LIMIT, INTERMEDIATE_LIMIT));
             if let Some(space) = &self.space {
                 value = multiply(&space.to_gain, value);
             }
@@ -691,9 +647,7 @@ impl GainMap {
             if let Some(space) = &self.space {
                 value = multiply(&space.from_gain, value);
             }
-            for (output, value) in pixel.iter_mut().zip(value) {
-                *output = value.clamp(-MAX_FINITE_F16, MAX_FINITE_F16);
-            }
+            *pixel = value.map(|value| value.clamp(-MAX_FINITE_F16, MAX_FINITE_F16));
         }
     }
 
@@ -705,9 +659,8 @@ impl GainMap {
     /// Linear gains at one base image pixel.
     fn gains(&self, x: usize, y: usize) -> [f32; 3] {
         let Some((columns, rows)) = &self.resampling else {
-            return std::array::from_fn(|channel| {
-                self.gain(channel, f32::from(self.code(x, y, channel)))
-            });
+            return self
+                .per_channel(|channel| self.gain(channel, f32::from(self.code(x, y, channel))));
         };
         let (x0, x1, tx) = columns.locate(x);
         let (y0, y1, ty) = rows.locate(y);
@@ -715,10 +668,23 @@ impl GainMap {
             let (a, b) = (f32::from(a), f32::from(b));
             a + (b - a) * weight
         };
-        std::array::from_fn(|channel| {
+        self.per_channel(|channel| {
             let top = mix(self.code(x0, y0, channel), self.code(x1, y0, channel), tx);
             let bottom = mix(self.code(x0, y1, channel), self.code(x1, y1, channel), tx);
             self.gain(channel, top + (bottom - top) * ty)
+        })
+    }
+
+    /// Computes the gains of a pixel, only once if all channels have the same.
+    fn per_channel(&self, gain: impl Fn(usize) -> f32) -> [f32; 3] {
+        // `gain` is called in one place only. With two, the compiler stops
+        // inlining it, which is much slower for gain maps with three channels.
+        let mut value = 0.0;
+        std::array::from_fn(|channel| {
+            if channel == 0 || !self.uniform {
+                value = gain(channel);
+            }
+            value
         })
     }
 

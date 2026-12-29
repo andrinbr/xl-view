@@ -35,6 +35,7 @@ Review the printed list and the Git diff, then run `cargo test`.
 | Files | Purpose |
 | --- | --- |
 | `pattern-srgb.jpg`, `grayscale.jpg`, `icc.jpg` | Twins of the JPEG XL fixtures: the test pattern, 3x2 grayscale, and 3x2 RGB with an Adobe RGB profile. |
+| `hdr-srgb-hlg-icc.jpg` | The twin of `hdr-srgb-hlg.jxl`, with HLG named by the CICP tag of its ICC profile. |
 | `progressive.jpg` | `pattern-srgb.jpg` as a progressive JPEG. |
 | `orientation-6.jpg` | The stored image of `orientation-6.jxl`, with EXIF orientation 6. |
 | `metadata.jpg` | The EXIF fields and XMP rating of `metadata.jxl`, in APP1 segments. |

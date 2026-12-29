@@ -16,6 +16,21 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The bytes of a PNG fixture without the chunk of the given type.
+fn png_without_chunk(name: &str, chunk_type: &[u8]) -> Vec<u8> {
+    let mut bytes = std::fs::read(fixture(name)).unwrap();
+    // A chunk is the length of its data, its type, the data and a checksum. All
+    // but the data take 4 bytes each.
+    let start = bytes
+        .windows(4)
+        .position(|window| window == chunk_type)
+        .unwrap()
+        - 4;
+    let length = u32::from_be_bytes(*bytes[start..].first_chunk().unwrap());
+    bytes.drain(start..start + 12 + usize::try_from(length).unwrap());
+    bytes
+}
+
 fn assert_near(actual: f32, expected: f32, tolerance: f32) {
     assert!(
         (actual - expected).abs() <= tolerance,
@@ -522,10 +537,7 @@ fn corrupt_and_truncated_inputs_return_typed_errors() {
         );
     }
     // Without its iCCP chunk, only the unsupported cICP describes the colors.
-    let mut bytes = std::fs::read(fixture("png/icc-cicp-unsupported.png")).unwrap();
-    let start = bytes.windows(4).position(|name| name == b"iCCP").unwrap() - 4;
-    let length = u32::from_be_bytes(*bytes[start..].first_chunk().unwrap());
-    bytes.drain(start..start + 12 + usize::try_from(length).unwrap());
+    let bytes = png_without_chunk("png/icc-cicp-unsupported.png", b"iCCP");
     assert!(matches!(
         decode_memory(&bytes, limits),
         Err(DecodeError::UnsupportedColorProfile(_))
@@ -1025,6 +1037,37 @@ fn png_color_follows_the_highest_priority_chunk() {
 }
 
 #[test]
+fn hdr_icc_profiles_decode_like_the_encoding_they_name() {
+    // The JPEG and TIFF files are compared in the tests of their formats.
+    let jxl = std::fs::read(fixture("jxl/hdr-p3-pq-icc.jxl")).unwrap();
+    let mut cases = vec![(jxl, "jxl/hdr-p3-pq.jxl")];
+    // Without its cICP chunk, a PNG decodes by its ICC profile.
+    for name in [
+        "png/pattern-pq.png",
+        "png/pattern-hlg.png",
+        "png/hdr-p3-pq.png",
+        "png/hdr-srgb-hlg.png",
+    ] {
+        cases.push((png_without_chunk(name, b"cICP"), name));
+    }
+    for (bytes, reference) in cases {
+        let limits = DecodeLimits::from_memory_ceiling_mib(64);
+        let decoded = decode_memory(&bytes, limits).unwrap();
+        let expected = decode_file(&fixture(reference), limits).unwrap();
+        assert!(pixels(&decoded) == pixels(&expected), "{reference}");
+        assert_eq!(
+            (decoded.source_dynamic_range, decoded.hdr_source),
+            (expected.source_dynamic_range, expected.hdr_source),
+            "{reference}"
+        );
+        assert_eq!(
+            decoded.metadata.color_encoding, expected.metadata.color_encoding,
+            "{reference}"
+        );
+    }
+}
+
+#[test]
 fn narrow_range_png_keeps_hlg_headroom_and_clamps_sdr() {
     let white = |nits: f32| nits / HDR_REFERENCE_WHITE_NITS;
     // (fixture, working-space red of each pixel)
@@ -1058,6 +1101,8 @@ fn jpeg_decodes_like_its_jpeg_xl_twin() {
         ("jpeg/grayscale.jpg", "jxl/grayscale.jxl"),
         // An Adobe RGB profile, which sRGB would miss by far more.
         ("jpeg/icc.jpg", "jxl/icc.jxl"),
+        // HLG named by an ICC profile, which decodes for a 1,000-nit display.
+        ("jpeg/hdr-srgb-hlg-icc.jpg", "jxl/hdr-srgb-hlg.jxl"),
         // EXIF orientation matches the codestream orientation of JPEG XL.
         ("jpeg/orientation-6.jpg", "jxl/orientation-6.jxl"),
     ] {
@@ -1105,6 +1150,8 @@ fn tiff_decodes_like_its_reference() {
         // An extra channel that is not alpha leaves the image opaque.
         ("extra-channel", "png/metadata.png", 0.000_02),
         ("icc", "jxl/icc.jxl", 0.000_02),
+        // PQ named by an ICC profile.
+        ("hdr-p3-pq-icc", "jxl/hdr-p3-pq.jxl", 0.000_02),
         ("orientation-6", "jxl/orientation-6.jxl", 0.000_02),
         // Linear floats in BT.2020 by an ICC profile, and in sRGB without one.
         ("linear-highlights", "jxl/linear-highlights.jxl", 0.000_02),

@@ -387,8 +387,9 @@ fn parse_xmp_rating(raw_payload: &[u8]) -> Result<Option<f64>, String> {
     }
 }
 
-fn invalid_xml(error: impl std::fmt::Display) -> String {
-    format!("invalid XMP XML: {error}")
+/// `Debug` includes the cause, which the `Display` of `quick-xml` errors leaves out.
+fn invalid_xml(error: impl std::fmt::Debug) -> String {
+    format!("invalid XMP XML: {error:?}")
 }
 
 /// Whether a resolved name is `Rating` in the XMP namespace.
@@ -735,7 +736,7 @@ mod tests {
         assert!(
             unclosed
                 .parse_error
-                .is_some_and(|error| error.contains("not closed"))
+                .is_some_and(|error| error.contains("MissingEndTag"))
         );
     }
 
@@ -818,12 +819,12 @@ mod tests {
         assert!(
             parse_xmp(declarations.as_bytes())
                 .parse_error
-                .is_some_and(|error| error.contains("namespace bindings"))
+                .is_some_and(|error| error.contains("TooManyBindings"))
         );
         assert!(
             parse_xmp("<a>".repeat(100_000).as_bytes())
                 .parse_error
-                .is_some_and(|error| error.contains("nests elements deeper"))
+                .is_some_and(|error| error.contains("TooDeeplyNested"))
         );
     }
 

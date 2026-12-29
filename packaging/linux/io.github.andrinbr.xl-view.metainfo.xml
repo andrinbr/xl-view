@@ -54,12 +54,26 @@
   </branding>
   <screenshots>
     <screenshot type="default">
-      <image>https://raw.githubusercontent.com/andrinbr/xl-view/v0.8.0/docs/screenshots/xl-view-example-image.png</image>
+      <image>https://raw.githubusercontent.com/andrinbr/xl-view/v0.9.0/docs/screenshots/xl-view-example-image.png</image>
       <caption>A large HDR panorama with the info sidebar open</caption>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.9.0" date="2026-12-29">
+      <url type="details">https://github.com/andrinbr/xl-view/releases/tag/v0.9.0</url>
+      <description>
+        <p>This release adds support for multiple windows, opens more HDR images, and loads images from network shares much faster.</p>
+        <ul>
+          <li>Added support for multiple windows: press N to open a new one and Q to close the current one</li>
+          <li>Added support for PQ and HLG ICC profiles</li>
+          <li>Made opening images from network shares much faster, especially JPEGs</li>
+          <li>Made gain map photos from most phones decode in 18-28% less time</li>
+          <li>Fixed macOS reporting the downloaded app as damaged</li>
+          <li>Fixed minor bugs and updated dependencies</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.8.0" date="2026-12-25">
       <url type="details">https://github.com/andrinbr/xl-view/releases/tag/v0.8.0</url>
       <description>

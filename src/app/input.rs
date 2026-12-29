@@ -23,7 +23,12 @@ pub(super) fn keyboard_action(
             Some(KeyboardAction::ZoomOut)
         }
         PhysicalKey::Code(KeyCode::KeyO) => Some(KeyboardAction::Open),
-        PhysicalKey::Code(KeyCode::KeyQ) => Some(KeyboardAction::Quit),
+        PhysicalKey::Code(KeyCode::KeyN) => Some(KeyboardAction::NewWindow),
+        PhysicalKey::Code(KeyCode::KeyQ) => Some(KeyboardAction::CloseWindow),
+        // Ctrl+W or Cmd+W. Without them, W pans.
+        PhysicalKey::Code(KeyCode::KeyW) if modifiers.control_key() || modifiers.meta_key() => {
+            Some(KeyboardAction::CloseWindow)
+        }
         PhysicalKey::Code(KeyCode::BracketLeft) => Some(KeyboardAction::ExposureDown),
         PhysicalKey::Code(KeyCode::BracketRight) => Some(KeyboardAction::ExposureUp),
         PhysicalKey::Code(KeyCode::KeyR) => Some(KeyboardAction::ResetViewAndExposure),
@@ -140,7 +145,8 @@ pub(super) enum FullscreenState {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum KeyboardAction {
-    Quit,
+    NewWindow,
+    CloseWindow,
     Open,
     Fit,
     OneToOne,
@@ -200,7 +206,8 @@ mod tests {
             (KeyCode::Minus, KeyboardAction::ZoomOut),
             (KeyCode::NumpadSubtract, KeyboardAction::ZoomOut),
             (KeyCode::KeyO, KeyboardAction::Open),
-            (KeyCode::KeyQ, KeyboardAction::Quit),
+            (KeyCode::KeyN, KeyboardAction::NewWindow),
+            (KeyCode::KeyQ, KeyboardAction::CloseWindow),
             (KeyCode::BracketLeft, KeyboardAction::ExposureDown),
             (KeyCode::BracketRight, KeyboardAction::ExposureUp),
             (KeyCode::KeyR, KeyboardAction::ResetViewAndExposure),
@@ -241,8 +248,18 @@ mod tests {
                 ModifiersState::CONTROL,
                 FullscreenState::Windowed,
             ),
-            Some(KeyboardAction::Quit),
+            Some(KeyboardAction::CloseWindow),
         );
+        for modifier in [ModifiersState::CONTROL, ModifiersState::META] {
+            assert_eq!(
+                keyboard_action(
+                    PhysicalKey::Code(KeyCode::KeyW),
+                    modifier,
+                    FullscreenState::Windowed,
+                ),
+                Some(KeyboardAction::CloseWindow),
+            );
+        }
         assert_eq!(
             keyboard_action(
                 PhysicalKey::Code(KeyCode::Escape),

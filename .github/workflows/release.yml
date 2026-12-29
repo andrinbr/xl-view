@@ -1,0 +1,182 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"] # only version tags, e.g. v1.0.0
+
+permissions:
+  contents: read
+
+jobs:
+  # The package jobs upload to a draft, and the publish job releases it once all files
+  # are there. A draft is never the latest release, so updaters keep using the previous
+  # one meanwhile. Uploads use --clobber so reruns can replace draft files. Immutable
+  # releases lock them once published. Every job below needs this one, so nothing is
+  # built if CI has not passed.
+  release:
+    name: Create draft release
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write # needed to create the GitHub release
+      actions: read # needed to look up the CI run on main
+    steps:
+      # The tests do not run again for a tag, so CI must have passed on main for this
+      # commit. Without a checkout, gh takes the repository from GH_REPO. A rerun reuses
+      # the release from the earlier attempt.
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ci_result=$(gh run list --workflow ci.yml --branch main --event push \
+            --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[0].conclusion')
+          test "$ci_result" = success ||
+            { echo "::error::CI has not passed on main for this commit"; exit 1; }
+          # Start the release notes with a table that links the right file for each computer.
+          # The names must match the files that the package jobs upload.
+          file="https://github.com/$GH_REPO/releases/download/$GITHUB_REF_NAME/xl-view-$GITHUB_REF_NAME"
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" --draft --generate-notes --verify-tag --notes-file - <<EOF
+          | Operating system | Processor | Download |
+          | --- | --- | --- |
+          | Linux | Intel or AMD (most PCs) | [Download AppImage]($file-linux-x86_64.AppImage) |
+          | Linux | ARM64 | [Download AppImage]($file-linux-aarch64.AppImage) |
+          | macOS | Apple silicon | [Download DMG]($file-macos-aarch64.dmg) |
+          | Windows | Intel or AMD (most PCs) | [Download installer]($file-windows-x86_64-setup.exe) or [portable ZIP]($file-windows-x86_64-portable.zip) |
+          | Windows | ARM64 (e.g. Snapdragon) | [Download installer]($file-windows-aarch64-setup.exe) or [portable ZIP]($file-windows-aarch64-portable.zip) |
+
+          macOS: If XL-View is blocked on first launch, [here's how to open it](https://github.com/$GH_REPO#macos).
+
+          <!-- Placeholder for release notes
+          ## What's new
+
+          This release adds ...
+
+          - Added **...**
+          - Made **...** faster
+          - Fixed ...
+          -->
+
+          EOF
+
+  appimage:
+    name: Build and upload AppImage (${{ matrix.arch }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: ubuntu-26.04 }
+          - { arch: aarch64, runner: ubuntu-26.04-arm }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write # needed to upload files to the GitHub release
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
+
+      - name: Build AppImage builder image
+        run: buildah build --file packaging/linux/appimage/Dockerfile --tag xl-view-appimage packaging/linux/appimage
+
+      - name: Build AppImage
+        run: podman run --rm --userns=keep-id:uid=1000,gid=1000 --volume "$GITHUB_WORKSPACE:/work" xl-view-appimage
+
+      - name: Verify release version
+        run: |
+          appimage="target/appimage/xl-view-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.AppImage"
+          test -f "$appimage" ||
+            { echo "::error::No AppImage matches release tag $GITHUB_REF_NAME"; exit 1; }
+          actual_version=$(
+            APPIMAGE_EXTRACT_AND_RUN=1 \
+              "$appimage" --version
+          )
+          test "$actual_version" = "xl-view ${GITHUB_REF_NAME#v}" ||
+            { echo "::error::AppImage reports '$actual_version', tag is '$GITHUB_REF_NAME'"; exit 1; }
+
+      - name: Upload AppImage
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          appimage="target/appimage/xl-view-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.AppImage"
+          gh release upload "$GITHUB_REF_NAME" "$appimage" "$appimage.zsync" --clobber
+
+  windows:
+    name: Build and upload Windows packages (${{ matrix.arch }})
+    needs: release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, runner: windows-2025 }
+          - { arch: aarch64, runner: windows-11-arm }
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write # needed to upload files to the GitHub release
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Install cargo-packager
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
+        with:
+          tool: cargo-packager@0.11.8
+
+      - name: Build Windows packages
+        shell: pwsh
+        run: ./packaging/windows/build-windows.ps1
+
+      - name: Upload Windows packages
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $packages = @(
+              "target/windows/xl-view-$tag-windows-${{ matrix.arch }}-portable.zip"
+              "target/windows/xl-view-$tag-windows-${{ matrix.arch }}-setup.exe"
+          )
+          gh release upload $tag $packages --clobber
+
+  macos:
+    name: Build and upload macOS package
+    needs: release
+    runs-on: macos-26
+    permissions:
+      contents: write # needed to upload files to the GitHub release
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Install cargo-packager
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
+        with:
+          tool: cargo-packager@0.11.8
+
+      - name: Build macOS package
+        run: ./packaging/macos/build-macos.sh
+
+      - name: Upload macOS package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dmg="target/macos/xl-view-${GITHUB_REF_NAME}-macos-aarch64.dmg"
+          gh release upload "$GITHUB_REF_NAME" "$dmg" --clobber
+
+  publish:
+    name: Publish release
+    needs: [appimage, windows, macos]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write # needed to publish the GitHub release
+    steps:
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

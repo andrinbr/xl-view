@@ -2,13 +2,19 @@
 # fields such as the version in sync with Cargo.toml.
 name = "xl-view"
 product-name = "XL-View"
-version = "0.8.0"
+version = "0.9.0"
 identifier = "io.github.andrinbr.xl-view"
 description = "A minimalist HDR image viewer optimized for large images"
 authors = ["Andrin Brunner"]
 copyright = "Copyright 2026 Andrin Brunner and contributors"
 icons = ["../../assets/icons/io.github.andrinbr.xl-view.icns"]
-formats = ["dmg"]
+formats = ["app", "dmg"]
+
+# Ad hoc sign the finished app before it goes into the DMG. The linker only signs
+# the binary, which leaves the bundle signature invalid and makes macOS report a
+# downloaded app as damaged. `signing-identity = "-"` is not used because it also
+# signs the DMG, and macOS refuses to open a downloaded DMG with an ad hoc signature.
+before-each-package-command = 'test "$CARGO_PACKAGER_FORMAT" != dmg || codesign --force --sign - "$APP_BUNDLE"'
 
 binaries = [
     { path = "xl-view", main = true },

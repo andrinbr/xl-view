@@ -4,7 +4,6 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    tags: ["v*"] # only version tags, e.g. v1.0.0
   pull_request:
     branches: [main]
 
@@ -13,7 +12,7 @@ permissions:
 
 jobs:
   quality-linux:
-    name: Quality checks (Linux)
+    name: Quality checks (Linux x86_64)
     runs-on: ubuntu-26.04
     env:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
@@ -33,6 +32,14 @@ jobs:
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
         with:
           tool: cargo-llvm-cov,cargo-deny,cargo-about@0.9.3
+
+      - name: Install Lavapipe
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes mesa-vulkan-drivers vulkan-tools
+
+      - name: Show Vulkan device information
+        run: vulkaninfo --summary
 
       - name: Restore Rust build cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
@@ -57,14 +64,6 @@ jobs:
       - name: Lint shell scripts
         run: shellcheck scripts/fixtures/*.sh packaging/linux/appimage/*.sh packaging/macos/*.sh
 
-      - name: Install Vulkan SDK and Lavapipe
-        uses: jakoch/install-vulkan-sdk-action@7fe84289ddbf750f7eff9f8e4588e600e1dd06c8 # pin v1.8.1
-        with:
-          install_lavapipe: true
-
-      - name: Show Vulkan device information
-        run: vulkaninfo --summary
-
       - name: Run tests and generate coverage
         run: |
           cargo llvm-cov --workspace --all-features --all-targets --locked \
@@ -85,7 +84,7 @@ jobs:
         with:
           pollingTimeoutSec: 600
 
-  # The other platforms run Clippy and tests. GPU tests are ignored by default, they run in the x86_64 Linux job.
+  # The other platforms run Clippy and tests. GPU tests are ignored by default, they run in the Linux x86_64 job.
   quality-platforms:
     name: Quality checks (${{ matrix.name }})
     strategy:
@@ -118,154 +117,3 @@ jobs:
 
       - name: Run tests
         run: cargo test --workspace --all-targets --all-features --locked
-
-  # The package jobs upload to a draft, and the publish job releases it once all files
-  # are there. A draft is never the latest release, so updaters keep using the previous
-  # one meanwhile. Uploads use --clobber so reruns can replace draft files. Immutable
-  # releases lock them once published. Every job below needs this one, so all are
-  # skipped unless a tag is pushed.
-  release:
-    name: Create draft release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
-    needs: [quality-linux, quality-platforms]
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: write # needed to create the GitHub release
-    steps:
-      # Without a checkout, gh takes the repository from GH_REPO. A rerun reuses the
-      # release from the earlier attempt.
-      - name: Create draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --draft --generate-notes --verify-tag
-
-  appimage:
-    name: Build and upload AppImage (${{ matrix.arch }})
-    needs: release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: x86_64, runner: ubuntu-26.04 }
-          - { arch: aarch64, runner: ubuntu-26.04-arm }
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: write # needed to upload files to the GitHub release
-    steps:
-      - name: Check out release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
-
-      - name: Build AppImage builder image
-        run: buildah build --file packaging/linux/appimage/Dockerfile --tag xl-view-appimage packaging/linux/appimage
-
-      - name: Build AppImage
-        run: podman run --rm --userns=keep-id:uid=1000,gid=1000 --volume "$GITHUB_WORKSPACE:/work" xl-view-appimage
-
-      - name: Verify release version
-        run: |
-          appimage="target/appimage/xl-view-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.AppImage"
-          test -f "$appimage" ||
-            { echo "::error::No AppImage matches release tag $GITHUB_REF_NAME"; exit 1; }
-          actual_version=$(
-            APPIMAGE_EXTRACT_AND_RUN=1 \
-              "$appimage" --version
-          )
-          test "$actual_version" = "xl-view ${GITHUB_REF_NAME#v}" ||
-            { echo "::error::AppImage reports '$actual_version', tag is '$GITHUB_REF_NAME'"; exit 1; }
-
-      - name: Upload AppImage
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          appimage="target/appimage/xl-view-${GITHUB_REF_NAME}-linux-${{ matrix.arch }}.AppImage"
-          gh release upload "$GITHUB_REF_NAME" "$appimage" "$appimage.zsync" --clobber
-
-  windows:
-    name: Build and upload Windows packages (${{ matrix.arch }})
-    needs: release
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { arch: x86_64, runner: windows-2025 }
-          - { arch: aarch64, runner: windows-11-arm }
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: write # needed to upload files to the GitHub release
-    steps:
-      - name: Check out release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
-
-      - name: Install Rust toolchain
-        run: rustup toolchain install
-
-      - name: Install cargo-packager
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
-        with:
-          tool: cargo-packager@0.11.8
-
-      - name: Restore Rust build cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
-
-      - name: Build Windows packages
-        shell: pwsh
-        run: ./packaging/windows/build-windows.ps1
-
-      - name: Upload Windows packages
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $tag = $env:GITHUB_REF_NAME
-          $packages = @(
-              "target/windows/xl-view-$tag-windows-${{ matrix.arch }}-portable.zip"
-              "target/windows/xl-view-$tag-windows-${{ matrix.arch }}-setup.exe"
-          )
-          gh release upload $tag $packages --clobber
-
-  macos:
-    name: Build and upload macOS package
-    needs: release
-    runs-on: macos-26
-    permissions:
-      contents: write # needed to upload files to the GitHub release
-    steps:
-      - name: Check out release tag
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # pin v7.0.1
-
-      - name: Install Rust toolchain
-        run: rustup toolchain install
-
-      - name: Install cargo-packager
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # pin v2.91.1
-        with:
-          tool: cargo-packager@0.11.8
-
-      - name: Restore Rust build cache
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # pin v2.9.3
-
-      - name: Build macOS package
-        run: ./packaging/macos/build-macos.sh
-
-      - name: Upload macOS package
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          dmg="target/macos/xl-view-${GITHUB_REF_NAME}-macos-aarch64.dmg"
-          gh release upload "$GITHUB_REF_NAME" "$dmg" --clobber
-
-  publish:
-    name: Publish release
-    needs: [appimage, windows, macos]
-    runs-on: ubuntu-26.04
-    permissions:
-      contents: write # needed to publish the GitHub release
-    steps:
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: gh release edit "$GITHUB_REF_NAME" --draft=false

@@ -32,7 +32,7 @@ Review the printed headers and the Git diff, then run `cargo test`.
 
 | Files | Purpose |
 | --- | --- |
-| `pattern-{srgb,pq,hlg}.png`, `hdr-p3-pq.png`, `hdr-srgb-hlg.png` | `djxl` twins of the JPEG XL fixtures. PQ and HLG are 16-bit with cICP, plus an iCCP whose profile has a PQ or HLG CICP tag, which XL-View rejects alone. `djxl` adds cLLI to `hdr-p3-pq.png` for its 1,000-nit target, which XL-View does not read. |
+| `pattern-{srgb,pq,hlg}.png`, `hdr-p3-pq.png`, `hdr-srgb-hlg.png` | `djxl` twins of the JPEG XL fixtures. PQ and HLG are 16-bit with cICP, plus an iCCP whose profile has a PQ or HLG CICP tag. A test removes the cICP to check that the iCCP alone gives the same image. `djxl` adds cLLI to `hdr-p3-pq.png` for its 1,000-nit target, which XL-View does not read. |
 | `grayscale.png`, `alpha.png`, `icc.png`, `linear-bt2020.png` | `djxl` twins: 8-bit grayscale, straight alpha, an Adobe RGB iCCP, and linear BT.2020 through cICP. |
 | `animation.png` | APNG twin of `animation.jxl`. Its static image is the first frame. |
 | `orientation-6.png` | The stored image of `orientation-6.jxl`, with EXIF orientation 6 in an eXIf chunk before the image data. |

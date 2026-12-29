@@ -57,9 +57,10 @@ assert_equal "$version_output" "xl-view $version" "release binary version"
 grep -Fqx "version = \"$version\"" "$packager_config" \
     || { echo "$packager_config version does not match xl-view $version" >&2; exit 1; }
 
-# Stage the binary and package it without Finder automation.
+# Stage the binary and package it without Finder automation. The signing hook in
+# Packager.toml reads APP_BUNDLE.
 install -m 0755 "$release_binary" "$package_dir/xl-view"
-CI=true cargo packager \
+CI=true APP_BUNDLE="$package_dir/XL-View.app" cargo packager \
     --config "$packager_config" \
     --out-dir "$package_dir" \
     --target "$target_triple"
@@ -84,6 +85,9 @@ contents="$app_bundle/Contents"
 plist="$contents/Info.plist"
 packaged_binary="$contents/MacOS/xl-view"
 resources="$contents/Resources"
+
+# An invalid signature would make macOS report the downloaded app as damaged.
+codesign --verify --strict "$app_bundle"
 
 # Validate the application bundle metadata.
 assert_equal "$(plutil -extract CFBundleIdentifier raw "$plist")" \

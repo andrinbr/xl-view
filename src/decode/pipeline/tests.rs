@@ -243,6 +243,52 @@ fn icc_profiles_match_the_channels_of_the_image() {
 }
 
 #[test]
+fn hdr_profiles_need_a_valid_and_supported_cicp_tag() {
+    let pq = JxlColorProfile::Simple(JxlColorEncoding::RgbColorSpace {
+        white_point: JxlWhitePoint::D65,
+        primaries: JxlPrimaries::P3,
+        transfer_function: JxlTransferFunction::PQ,
+        rendering_intent: RenderingIntent::Relative,
+    });
+    let icc = pq.try_as_icc().unwrap().to_vec();
+    assert_eq!(hdr_profile(&JxlColorProfile::Icc(icc.clone())), Some(pq));
+
+    // The tag table lies before the tag data, so its first `cicp` is the
+    // tag's entry: signature, offset and size.
+    let entry = 132
+        + icc[132..]
+            .chunks(12)
+            .position(|tag| tag.starts_with(b"cicp"))
+            .unwrap()
+            * 12;
+    let offset = u32::from_be_bytes(icc[entry + 4..entry + 8].try_into().unwrap());
+    let code_points = usize::try_from(offset).unwrap() + 8;
+    let edited = |at: usize, bytes: &[u8]| {
+        let mut edited = icc.clone();
+        edited[at..at + bytes.len()].copy_from_slice(bytes);
+        edited
+    };
+    for (case, icc) in [
+        (
+            "a tag without room for its code points",
+            edited(entry + 8, &8_u32.to_be_bytes()),
+        ),
+        (
+            "a profile that ends before the tag",
+            edited(0, &offset.to_be_bytes()),
+        ),
+        ("no profile signature", edited(36, b"none")),
+        ("a CMYK profile", edited(16, b"CMYK")),
+        ("unspecified primaries", edited(code_points, &[2])),
+        ("an SDR transfer", edited(code_points + 1, &[13])),
+        ("YCbCr matrix coefficients", edited(code_points + 2, &[1])),
+        ("narrow range", edited(code_points + 3, &[0])),
+    ] {
+        assert_eq!(hdr_profile(&JxlColorProfile::Icc(icc)), None, "{case}");
+    }
+}
+
+#[test]
 fn icc_descriptions_skip_byte_order_marks_and_prefer_english() {
     let desc = |unicode: &str, ascii: &str| {
         ProfileText::Description(moxcms::DescriptionString {

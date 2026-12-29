@@ -44,8 +44,8 @@ append_chunk() {
 # Twins of JPEG XL fixtures. The JPEG XL files are lossless, so each PNG holds
 # the same samples. djxl writes PQ and HLG as 16-bit cICP images, adds an iCCP
 # profile and cHRM for older decoders, and adds cLLI for a 1,000-nit PQ target,
-# which XL-View does not read. Their iCCP carries a PQ or HLG CICP tag, which
-# XL-View rejects on its own, so these also check that cICP takes priority.
+# which XL-View does not read. Their iCCP carries a PQ or HLG CICP tag, and a
+# test removes the cICP to check that the iCCP alone gives the same image.
 for name in pattern-srgb pattern-pq pattern-hlg hdr-p3-pq hdr-srgb-hlg \
     grayscale alpha icc linear-bt2020 animation
 do
